@@ -60,7 +60,7 @@ if [ -e "$out.timeout" ]; then
   exit 124
 fi
 # No semihosting (hvf): the kernel printed its status before powering off.
-if [ "$status" = 0 ] && grep -q '^\[exit\] ' "$out"; then
-  status=$(grep '^\[exit\] ' "$out" | tail -1 | tr -dc '0-9')
+if [ "$status" = 0 ] && grep -aq '^\[exit\] ' "$out"; then
+  status=$(grep -a '^\[exit\] ' "$out" | tail -1 | tr -dc '0-9')
 fi
 exit "$status"

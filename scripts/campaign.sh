@@ -28,7 +28,7 @@ for n in $(seq 1 "$runs"); do
     "$here/qemu-run.sh" "$machine" "$kernel" "$timeout_s" "$log" >/dev/null 2>&1
   fi
   status=$?
-  if [ "$status" = 0 ] && grep -Eq "$marker" "$log"; then
+  if [ "$status" = 0 ] && grep -aEq "$marker" "$log"; then
     pass=$((pass + 1))
   else
     fail=$((fail + 1))
