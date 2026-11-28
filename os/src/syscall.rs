@@ -245,9 +245,9 @@ fn sys_close(p: &Process, fd: u64) -> Result<i64, Errno> {
 
 fn sys_readdir(p: &Process, fd: u64, buf: u64, len: usize) -> Result<i64, Errno> {
     let file = p.fd(fd_arg(fd)?)?;
-    match file.readdir()? {
+    match file.readdir_peek()? {
         None => Ok(0),
-        Some((kind, name)) => {
+        Some((pos, kind, name)) => {
             let mut out = Vec::with_capacity(name.len() + 1);
             out.push(kind as u8);
             out.extend_from_slice(name.as_bytes());
@@ -255,6 +255,9 @@ fn sys_readdir(p: &Process, fd: u64, buf: u64, len: usize) -> Result<i64, Errno>
                 return Err(Errno::EINVAL);
             }
             copy_out(p, buf, &out)?;
+            // Only now: an entry that did not fit or could not be copied
+            // is returned again by the next call.
+            file.readdir_advance(pos);
             Ok(out.len() as i64)
         }
     }

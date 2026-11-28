@@ -420,16 +420,33 @@ impl File {
         }
     }
 
-    /// Next directory entry: `(kind, name)`, or `None` at the end.
-    pub fn readdir(&self) -> Result<Option<(Kind, String)>, Errno> {
+    /// The directory entry at the current position, without moving past
+    /// it: `(position, kind, name)`, or `None` at the end. Call
+    /// [`readdir_advance`](Self::readdir_advance) once the entry has been
+    /// delivered, so an entry the caller failed to hand on is not lost.
+    pub fn readdir_peek(&self) -> Result<Option<(u64, Kind, String)>, Errno> {
         let FileKind::Inode(n) = &self.kind else { return Err(Errno::ENOTDIR) };
         let e = n.entries()?.lock();
-        let mut pos = self.pos.lock();
-        let r = e.iter().nth(*pos as usize).map(|(k, v)| (v.kind(), k.clone()));
-        if r.is_some() {
-            *pos += 1;
+        let pos = *self.pos.lock();
+        Ok(e.iter().nth(pos as usize).map(|(k, v)| (pos, v.kind(), k.clone())))
+    }
+
+    /// Move past the entry [`readdir_peek`](Self::readdir_peek) returned at
+    /// `pos` (unless someone sharing this open file already did).
+    pub fn readdir_advance(&self, pos: u64) {
+        let mut p = self.pos.lock();
+        if *p == pos {
+            *p += 1;
         }
-        Ok(r)
+    }
+
+    /// Next directory entry: `(kind, name)`, or `None` at the end.
+    pub fn readdir(&self) -> Result<Option<(Kind, String)>, Errno> {
+        let r = self.readdir_peek()?;
+        Ok(r.map(|(pos, kind, name)| {
+            self.readdir_advance(pos);
+            (kind, name)
+        }))
     }
 
     /// Bytes that can be read without blocking (console and pipes).
