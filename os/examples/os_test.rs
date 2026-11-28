@@ -84,6 +84,7 @@ fn main() {
         ("read_interrupted_by_kill", read_interrupted_by_kill),
         ("procinfo", procinfo),
         ("console_line_discipline", console_line_discipline),
+        ("console_two_readers", console_two_readers),
         ("ctrl_c_kills_foreground", ctrl_c_kills_foreground),
         ("shell_session", shell_session),
         ("resources_back_to_baseline", resources_back_to_baseline),
@@ -599,6 +600,41 @@ fn ctrl_c_kills_foreground() -> TestResult {
     let got = String::from_utf8_lossy(&out.captured()).into_owned();
     ensure!(got == "\n", "cat read {:?}", got);
     Ok(format!("foreground spin interrupted (status -2) in {} us; no foreground: line abandoned", us))
+}
+
+/// Two processes reading the console: one line goes to one of them, and
+/// the other keeps waiting (it used to get a false end of file).
+fn console_two_readers() -> TestResult {
+    console::flush_input();
+    let out = Output::capture();
+    let reader = |out: &Output| -> Result<Pid, String> {
+        let mut fds = FdTable::new();
+        fds.set(0, File::console()).map_err(|e| format!("{:?}", e))?;
+        fds.set(1, out.file()).map_err(|e| format!("{:?}", e))?;
+        spawn_with("cat", &[], SpawnOptions { files: Some(fds), ..Default::default() })
+    };
+    let a = reader(&out)?;
+    let b = reader(&out)?;
+    wait_blocked(a)?;
+    wait_blocked(b)?;
+    for i in 0..20 {
+        console::inject(format!("line {}\n", i).as_bytes());
+        thread::sleep(Duration::from_millis(3));
+        for p in [a, b] {
+            let st = process::find(p).and_then(|q| q.status());
+            ensure!(st.is_none(), "reader {} exited ({:?}) after line {}", p, st, i);
+        }
+    }
+    wait_captured(&out, "line 19\n")?;
+    console::inject(b"\x04");
+    console::inject(b"\x04");
+    ensure!(wait(a)? == 0 && wait(b)? == 0, "readers did not exit cleanly");
+    let got = String::from_utf8_lossy(&out.captured()).into_owned();
+    for i in 0..20 {
+        let l = format!("line {}\n", i);
+        ensure!(got.matches(l.as_str()).count() == 1, "{:?} read {} times: {:?}", l, got.matches(l.as_str()).count(), got);
+    }
+    Ok(String::from("20 lines, each read once; neither reader saw a false EOF"))
 }
 
 struct Typist {

@@ -210,8 +210,15 @@ pub fn read(buf: &mut [u8]) -> Result<usize, Errno> {
     if buf.is_empty() {
         return Ok(0);
     }
-    READABLE.wait_until_interruptible(|| !INPUT.lock().queue.is_empty()).map_err(|_| Errno::EINTR)?;
-    let mut inp = INPUT.lock();
+    let mut inp = loop {
+        READABLE.wait_until_interruptible(|| !INPUT.lock().queue.is_empty()).map_err(|_| Errno::EINTR)?;
+        let inp = INPUT.lock();
+        // Several readers are woken at once: one of them may have taken
+        // the input since the check.
+        if !inp.queue.is_empty() {
+            break inp;
+        }
+    };
     if inp.queue.front() == Some(&EOF) {
         inp.queue.pop_front();
         return Ok(0);
