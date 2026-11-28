@@ -188,8 +188,8 @@ fn master(seed: u64, rounds: u64, calls: u64) -> i32 {
         }
         // The worker's result masks, if it got to write them.
         if let Ok(data) = ulib::File::read_only(STATS).and_then(|f| f.read_to_end()) {
-            for (i, w) in data.chunks_exact(8).take(NSYS + 1).enumerate() {
-                let v = u64::from_le_bytes(w.try_into().unwrap());
+            for (i, w) in data.as_chunks::<8>().0.iter().take(NSYS + 1).enumerate() {
+                let v = u64::from_le_bytes(*w);
                 if i < NSYS {
                     seen[i] |= v;
                 } else {
@@ -346,7 +346,7 @@ impl Worker {
             6 => self.edge + 2 * PAGE - 1 - self.rng.below(64), // runs off the heap
             7 => self.edge + self.rng.below(2 * PAGE),
             8 => STACK_BOTTOM + self.rng.below(PAGE), // the stack's unused bottom
-            9 => main as usize as u64 + self.rng.below(64), // read-only text
+            9 => main as *const () as usize as u64 + self.rng.below(64), // read-only text
             10 => *self.rng.pick(&KERNEL_ADDRS) + self.rng.below(8),
             11 => USER_BASE + self.rng.below(0x10_0000), // unmapped start of the window
             12 => USER_END - self.rng.below(16),
@@ -740,8 +740,8 @@ impl Worker {
 
     /// Kill and wait for every child.
     fn reap_all(&mut self) {
-        for i in 0..self.nchildren {
-            ulib::kill(self.children[i]);
+        for &c in &self.children[..self.nchildren] {
+            ulib::kill(c);
         }
         while self.nchildren > 0 {
             let (pid, _) = ulib::wait(-1);
@@ -815,8 +815,8 @@ impl Worker {
             let top = USER_END - self.rng.below(8);
             self.sys(nr::GETCWD, top, 16, 0);
             let fd = self.rng.below(MAX_FDS);
-            self.sys(nr::READ, fd, main as usize as u64, 16);
-            let fds = main as usize as u64;
+            self.sys(nr::READ, fd, main as *const () as usize as u64, 16);
+            let fds = main as *const () as usize as u64;
             self.sys(nr::PIPE, fds, 0, 0);
         }
     }
@@ -939,7 +939,7 @@ impl Worker {
                 ulib::chdir(d)
             }
             7 => {
-                let fd = self.sys(nr::OPEN, b"/tmp/fz\0".as_ptr() as u64, 1, 0);
+                let fd = self.sys(nr::OPEN, c"/tmp/fz".as_ptr() as u64, 1, 0);
                 if fd >= 0 {
                     // Entries one at a time with a buffer that is often too small.
                     for _ in 0..8 {
