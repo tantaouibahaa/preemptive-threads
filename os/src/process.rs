@@ -115,6 +115,8 @@ pub struct Process {
     /// negative). One atomic, so whoever sees the process killed also sees
     /// the status it was killed with.
     kill_status: AtomicI32,
+    /// Killed as part of its whole group ([`kill_group`], e.g. Ctrl-C).
+    group_killed: AtomicBool,
     detached: AtomicBool,
     thread: IrqSpinLock<Option<Thread>>,
     fault: IrqSpinLock<Option<Fault>>,
@@ -354,6 +356,7 @@ pub fn spawn(image: Image<'_>, argv: &[&[u8]], opts: SpawnOptions) -> Result<Pid
             cwd: Mutex::new(cwd),
             status: IrqSpinLock::new(None),
             kill_status: AtomicI32::new(0),
+            group_killed: AtomicBool::new(false),
             detached: AtomicBool::new(false),
             thread: IrqSpinLock::new(None),
             fault: IrqSpinLock::new(None),
@@ -362,9 +365,12 @@ pub fn spawn(image: Image<'_>, argv: &[&[u8]], opts: SpawnOptions) -> Result<Pid
         // A parent killed (or a group being killed, e.g. by Ctrl-C) while
         // we were setting up must not leave this child behind: `kill_group`
         // looks for new members once more after killing the ones it found,
-        // so either it sees this child or we see the kill here.
+        // so either it sees this child or we see the kill here. One member
+        // killed on its own (`kill`) does not doom the group.
         let doomed = parent.as_ref().is_some_and(|q| q.killed())
-            || t.values().any(|q| q.pid != pid && q.pgid() == pgid && q.killed() && q.status().is_none());
+            || t.values().any(|q| {
+                q.pid != pid && q.pgid() == pgid && q.group_killed.load(Ordering::SeqCst) && q.status().is_none()
+            });
         if doomed {
             t.remove(&pid);
             drop(t);
@@ -562,6 +568,10 @@ pub fn kill_group(pgid: Pid, status: i32) -> usize {
             .map(|p| p.pid())
             .collect();
         for &pid in &victims {
+            if let Some(p) = find(pid) {
+                // Before the kill itself: see the `doomed` check in `spawn`.
+                p.group_killed.store(true, Ordering::SeqCst);
+            }
             let _ = kill_with(pid, status);
         }
         killed += victims.len();

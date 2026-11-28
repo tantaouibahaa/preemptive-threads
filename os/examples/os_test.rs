@@ -90,6 +90,7 @@ fn main() {
         ("typeahead_survives_job_switch", typeahead_survives_job_switch),
         ("ctrl_c_kills_foreground", ctrl_c_kills_foreground),
         ("ctrl_c_races_spawn", ctrl_c_races_spawn),
+        ("spawn_after_killing_a_group_member", spawn_after_killing_a_group_member),
         ("job_control", job_control),
         ("shell_session", shell_session),
         ("resources_back_to_baseline", resources_back_to_baseline),
@@ -756,6 +757,32 @@ fn ctrl_c_races_spawn() -> TestResult {
         thread::sleep(Duration::from_millis(5));
     }
     Ok(format!("{} rounds: the whole group died every time", total))
+}
+
+/// Killing one process of a group is not killing the group: a spawn into
+/// that group right after (while the killed one is still on its way out)
+/// must work. It used to fail with EINTR, as if a Ctrl-C were under way
+/// (found by the syscall fuzzer: a worker that killed a child could not
+/// start the next one).
+fn spawn_after_killing_a_group_member() -> TestResult {
+    let leader = spawn_with("spin", &["10000"], SpawnOptions { pgid: Some(0), ..Default::default() })?;
+    let mut refused = 0;
+    let rounds = 200;
+    for _ in 0..rounds {
+        let victim = spawn_with("spin", &["10000"], SpawnOptions { pgid: Some(leader), ..Default::default() })?;
+        process::kill(victim).map_err(|e| format!("kill: {:?}", e))?;
+        match spawn_with("hello", &[], SpawnOptions { pgid: Some(leader), ..Default::default() }) {
+            Ok(pid) => {
+                wait(pid)?;
+            }
+            Err(_) => refused += 1,
+        }
+        wait(victim)?;
+    }
+    process::kill(leader).map_err(|e| format!("kill: {:?}", e))?;
+    wait(leader)?;
+    ensure!(refused == 0, "{} of {} spawns into the group refused after one member was killed", refused, rounds);
+    Ok(format!("{} spawns right after killing another member of the group", rounds))
 }
 
 /// The console's session leader decides the foreground; jobs cannot take
