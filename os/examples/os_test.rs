@@ -426,7 +426,7 @@ fn process_limits() -> TestResult {
     // One process maps at most a quarter of RAM.
     let (_, st, out) = run("sbrk", &["hog"])?;
     let mib: usize = out.trim().strip_prefix("hog: ").and_then(|s| s.strip_suffix(" MiB")).and_then(|s| s.parse().ok()).ok_or_else(|| format!("sbrk hog said {:?}", out))?;
-    let cap = pt_os::mm::max_process_pages() * 4096 >> 20;
+    let cap = (pt_os::mm::max_process_pages() * 4096) >> 20;
     ensure!(st == 0 && mib + 1 >= cap && mib <= cap, "sbrk hog got {} MiB (cap {} MiB)", mib, cap);
     let (_, hs, _) = run("hello", &[])?;
     ensure!(hs == 0, "hello after sbrk hog exited {}", hs);

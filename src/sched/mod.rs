@@ -168,7 +168,7 @@ impl Tcb {
     /// Effective priority (including priority inheritance boosts).
     ///
     /// SeqCst: queueing stores `rq_cpu` and then reads this, a boost stores
-    /// this and then reads `rq_cpu` (see [`set_effective_priority`]).
+    /// this and then reads `rq_cpu` (see `set_effective_priority`).
     pub fn priority(&self) -> u8 {
         self.prio.load(Ordering::SeqCst)
     }

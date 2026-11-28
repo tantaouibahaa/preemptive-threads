@@ -747,9 +747,9 @@ fn cpu_time_monotonic() -> TestResult {
         while !STOP.load(Ordering::Acquire) {
             spin_work(200);
             i += 1;
-            if i % 3 == 0 {
+            if i.is_multiple_of(3) {
                 thread::yield_now();
-            } else if i % 7 == 0 {
+            } else if i.is_multiple_of(7) {
                 thread::sleep(Duration::from_micros(100));
             }
         }
