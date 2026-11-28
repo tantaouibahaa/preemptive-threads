@@ -49,6 +49,9 @@ pub const MAX_PROCS: usize = USER_ASIDS;
 pub const RESERVED_PROCS: usize = 4;
 /// Most children (running or not yet waited for) one process may have.
 pub const MAX_CHILDREN: usize = 64;
+/// Largest pid; after it, pids start again from 1, skipping any still in
+/// use as a pid, process group or session.
+pub const PID_MAX: Pid = i32::MAX as Pid;
 /// Kernel stack of a process thread.
 const KERNEL_STACK: usize = 32 * 1024;
 
@@ -223,6 +226,26 @@ pub fn group_in_session(pgid: Pid, sid: Pid) -> bool {
     TABLE.lock().values().any(|q| q.pgid() == pgid && q.sid == sid)
 }
 
+/// Next free pid. Called with the table locked.
+fn alloc_pid(t: &BTreeMap<Pid, Arc<Process>>) -> Pid {
+    loop {
+        let mut pid = NEXT_PID.fetch_add(1, Ordering::Relaxed);
+        if pid == 0 || pid > PID_MAX {
+            NEXT_PID.store(2, Ordering::Relaxed);
+            pid = 1;
+        }
+        if !t.contains_key(&pid) && !t.values().any(|q| q.pgid() == pid || q.sid == pid) {
+            return pid;
+        }
+    }
+}
+
+/// Make the next pid handed out `pid` (tests of the wrap-around).
+#[doc(hidden)]
+pub fn set_next_pid(pid: Pid) {
+    NEXT_PID.store(pid, Ordering::Relaxed);
+}
+
 /// Look up a live or zombie process.
 pub fn find(pid: Pid) -> Option<Arc<Process>> {
     TABLE.lock().get(&pid).cloned()
@@ -297,7 +320,6 @@ pub fn spawn(image: Image<'_>, argv: &[&[u8]], opts: SpawnOptions) -> Result<Pid
         Image::Elf(e) => (String::from("<elf>"), crate::elf::load(&mut mm, e)?),
     };
     let (sp, argv_ptr) = mm.setup_stack(argv)?;
-    let pid = NEXT_PID.fetch_add(1, Ordering::Relaxed);
     let files = opts.files.clone().unwrap_or_else(|| {
         let mut t = FdTable::new();
         let out = opts.output.file();
@@ -315,6 +337,7 @@ pub fn spawn(image: Image<'_>, argv: &[&[u8]], opts: SpawnOptions) -> Result<Pid
         if parent.is_some() && t.values().filter(|c| c.parent() == opts.parent).count() >= MAX_CHILDREN {
             return Err(Errno::EAGAIN);
         }
+        let pid = alloc_pid(&t);
         let pgid = match (opts.pgid, &parent) {
             (Some(0), _) | (None, None) => pid,
             (Some(g), _) => g,
@@ -350,6 +373,7 @@ pub fn spawn(image: Image<'_>, argv: &[&[u8]], opts: SpawnOptions) -> Result<Pid
         }
         p
     };
+    let pid = p.pid;
     if opts.console_session {
         crate::console::set_session(pid);
     }

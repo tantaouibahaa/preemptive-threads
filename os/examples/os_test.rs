@@ -77,6 +77,7 @@ fn main() {
         ("elf_rejected", elf_rejected),
         ("asid_exhaustion", asid_exhaustion),
         ("process_limits", process_limits),
+        ("pid_wraparound", pid_wraparound),
         ("vfs_files_and_dirs", vfs_files_and_dirs),
         ("fs_limits", fs_limits),
         ("fd_inheritance", fd_inheritance),
@@ -189,6 +190,12 @@ fn el0_hello_exit_code() -> TestResult {
     ensure!(out.starts_with("hello from EL0"), "output {:?}", out);
     let (_, status42, _) = run("hello", &["42"])?;
     ensure!(status42 == 42, "hello 42 exited with {}", status42);
+    // Only the low 8 bits of an exit code count (a negative status means
+    // a signal, which only the kernel reports).
+    for (code, want) in [("300", 44), ("4294967285", 245)] {
+        let (_, st, _) = run("hello", &[code])?;
+        ensure!(st == want, "exit({}) -> wait() = {} (expected {})", code, st, want);
+    }
     Ok(format!("pid {} said {:?}, exit 0; exit(42) -> wait() = {}", pid, out.trim_end(), status42))
 }
 
@@ -424,6 +431,25 @@ fn process_limits() -> TestResult {
     let (_, hs, _) = run("hello", &[])?;
     ensure!(hs == 0, "hello after sbrk hog exited {}", hs);
     Ok(format!("{} processes: user spawn EAGAIN, kernel spawn ok; sbrk stopped at {} MiB of {} MiB", process::count() + pids.len(), mib, cap))
+}
+
+/// Pids wrap around below `i32::MAX`, never to 0, skipping pids in use.
+fn pid_wraparound() -> TestResult {
+    let keep = spawn("sleep", &["100"])?;
+    process::set_next_pid(keep);
+    let a = spawn("hello", &[])?;
+    ensure!(a != keep, "pid {} handed out twice", keep);
+    process::set_next_pid(process::PID_MAX);
+    let b = spawn("hello", &[])?;
+    let c = spawn("hello", &[])?;
+    for p in [a, b, c] {
+        wait(p)?;
+    }
+    pt_os::kill(keep).map_err(|e| format!("{:?}", e))?;
+    wait(keep)?;
+    ensure!(b == process::PID_MAX, "pid at PID_MAX: {}", b);
+    ensure!(c != 0 && c != keep && c < b, "pid after PID_MAX: {}", c);
+    Ok(format!("{} skipped (in use) -> {}; {} wraps to {}", keep, a, b, c))
 }
 
 /// The ramfs, the inode table and the pipes are bounded; filling them gives

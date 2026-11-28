@@ -7,7 +7,7 @@
 //!
 //! | nr | name | arguments | result |
 //! |----|------|-----------|--------|
-//! | 0 | `exit` | code | does not return |
+//! | 0 | `exit` | code (only the low 8 bits are kept, as in POSIX) | does not return |
 //! | 1 | `write` | fd, buf, len | bytes written |
 //! | 2 | `read` | fd, buf, len | bytes read, 0 = end of file |
 //! | 3 | `open` | path, flags (read 1, write 2, create 4, truncate 8, append 16) | fd |
@@ -146,7 +146,10 @@ pub enum Action {
 pub fn dispatch(p: &Arc<Process>, f: &TrapFrame) -> Action {
     let a = f.x;
     let r = match f.x[8] {
-        nr::EXIT => return Action::Exit(a[0] as i32),
+        // POSIX: the status a parent sees is the low 8 bits of the code;
+        // negative statuses mean "killed by a signal" and only the kernel
+        // reports those.
+        nr::EXIT => return Action::Exit((a[0] & 0xff) as i32),
         nr::WRITE => sys_write(p, a[0], a[1], a[2] as usize),
         nr::READ => sys_read(p, a[0], a[1], a[2] as usize),
         nr::OPEN => sys_open(p, a[0], a[1] as u32),
