@@ -104,6 +104,7 @@ fn main() {
         ("memory_map", memory_map),
         ("cpu_time_monotonic", cpu_time_monotonic),
         ("serror_unmasked", serror_unmasked),
+        ("early_timer_irq_ignored", early_timer_irq_ignored),
         ("threads_reaped", threads_reaped),
     ];
     let names: Vec<&'static str> = tests.iter().map(|t| t.0).collect();
@@ -804,6 +805,43 @@ fn serror_unmasked() -> TestResult {
     ensure!(r == (true, true, true, true), "SError unmasked at start/yield/sleep/preemption: {:?}", r);
     ensure!(pt::arch::serrors_enabled(), "SError masked in the test thread");
     Ok(String::from("DAIF.A clear in new threads, after yield, sleep and preemption"))
+}
+
+/// A timer interrupt before the tick is due (here: the comparator moved to
+/// "now" by hand) is ignored and the real tick re-armed. Counting it as a
+/// tick would push the next real one out by a whole period every time.
+fn early_timer_irq_ignored() -> TestResult {
+    const CPU: usize = 2;
+    let h = Builder::new().cpu(CPU).spawn(|| {
+        let before = pt::stats().cpus[CPU].ticks;
+        let t0 = Instant::now();
+        for _ in 0..200 {
+            let now = pt::arch::timer::counter();
+            pt::arch::timer::set_deadline(now);
+            // Wait until the interrupt was taken (the handler re-arms it).
+            while cntp_cval() <= now {
+                spin_work(10);
+            }
+        }
+        let took = t0.elapsed();
+        let early = pt::stats().cpus[CPU].ticks - before;
+        // The real tick still comes.
+        let mid = pt::stats().cpus[CPU].ticks;
+        spin_for(Duration::from_millis(10));
+        (early, took, pt::stats().cpus[CPU].ticks - mid)
+    }).unwrap();
+    let (ticks, took, later) = h.join();
+    let ms = took.as_millis() as u64;
+    ensure!(ticks <= ms + 2, "200 early timer IRQs in {} ms counted as {} ticks", ms, ticks);
+    ensure!(later >= 5, "only {} ticks in the 10 ms after the early IRQs", later);
+    Ok(format!("200 early IRQs in {} ms: {} ticks; then {} ticks in 10 ms", ms, ticks, later))
+}
+
+fn cntp_cval() -> u64 {
+    let v: u64;
+    // SAFETY: reading the timer comparator has no side effects.
+    unsafe { core::arch::asm!("mrs {}, cntp_cval_el0", out(reg) v, options(nomem, nostack, preserves_flags)) };
+    v
 }
 
 fn threads_reaped() -> TestResult {

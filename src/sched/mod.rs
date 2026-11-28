@@ -846,7 +846,14 @@ pub(crate) fn on_tick() {
     let cpu = this_cpu();
     let period = TICK_TICKS.load(Ordering::Relaxed);
     let now = arch::timer::counter();
-    let mut next = cpu.next_tick.load(Ordering::Relaxed) + period;
+    let due = cpu.next_tick.load(Ordering::Relaxed);
+    if now < due {
+        // Early or spurious (e.g. a comparator someone else reprogrammed):
+        // not a tick. Re-arm for the real one and do nothing else.
+        arch::timer::set_deadline(due);
+        return;
+    }
+    let mut next = due + period;
     if next <= now {
         next = now + period;
     }
