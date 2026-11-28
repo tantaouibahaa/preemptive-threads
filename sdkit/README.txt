@@ -8,9 +8,9 @@ Files (all rebuilt by `make sdkit` from one commit; SHA256SUMS lists them):
   config.txt                             picks the kernel: one kernel= line
 and five kernels, booted in this order:
   uart0.img    serial + ACT LED check, no MMU, no OS            STAGE 0
-  test8.img    thread test suite (18 tests)                      STAGE 1
+  test8.img    thread test suite (24 tests)                      STAGE 1
   kernel8.img  threading demo (LED + worker lines)               STAGE 1
-  ostest8.img  pt-os test suite (21 tests)                       STAGE 2
+  ostest8.img  pt-os test suite (28 tests)                       STAGE 2
   ptos8.img    pt-os, the full OS with its shell                 STAGE 2
 None of them uses semihosting: a test kernel prints its verdict and then
 halts, it does not try to power off. None uses AES/SHA instructions (the
@@ -61,7 +61,7 @@ STAGE 1 - the thread library
 1. Edit config.txt on the card: kernel=test8.img (one kernel= line only).
    Power-cycle the Pi with screen open. Within ~2 s you should see the
    [boot] lines, the test kernel banner and 18 "[TEST] ... ok" lines ending in:
-     ALL 18 TESTS PASSED on 4 cores
+     ALL 24 TESTS PASSED on 4 cores
    Copy the whole serial output and paste it back.
 
 2. Demo: change it to kernel=kernel8.img, boot again. You should see
@@ -75,7 +75,7 @@ Same card, same wiring, same screen session.
 
 1. Set  kernel=ostest8.img  and power-cycle. After a few seconds it should
    end with:
-     ALL 21 OS TESTS PASSED on 4 cores
+     ALL 28 OS TESTS PASSED on 4 cores
    then stay silent (the cores halt). Paste the whole output.
 
 2. Set  kernel=ptos8.img  and power-cycle. You should see:

@@ -78,27 +78,34 @@ Actions runs it on every push.
 
 | Machine | thread tests (`make test-threads`) | OS tests (`make test-os`) | shell session (`make test-shell`) |
 |---------|------------------|--------------|----------------|
-| QEMU `virt`, entered at EL1 (PSCI over HVC) | 16/16 | 21/21 | 17/17 checks |
-| QEMU `virt,virtualization=on`, entered at EL2 (EL2 to EL1 drop, PSCI over SMC) | 16/16 | 21/21 | 17/17 checks |
-| QEMU `raspi3b`, flat image released through the spin-table stub at EL2, like the Pi firmware | 16/16 | 21/21 | 17/17 checks |
+| QEMU `virt`, entered at EL1 (PSCI over HVC) | 24/24 | 28/28 | 21/21 checks |
+| QEMU `virt,virtualization=on`, entered at EL2 (EL2 to EL1 drop, PSCI over SMC) | 24/24 | 28/28 | 21/21 checks |
+| QEMU `raspi3b`, flat image released through the spin-table stub at EL2, like the Pi firmware | 24/24 | 28/28 | 21/21 checks |
 | Real Raspberry Pi Zero 2 W | verified on QEMU raspi3b; real Pi Zero 2 W pending | | |
 
 - **Thread tests** (`examples/test_kernel.rs`) check SMP boot,
   preemption, join values, mutexes under contention, channels, sleep
-  accuracy, priority inheritance and bands, FIFO, semaphores, condvars, FP
-  state across preemption, and that threads are reaped without leaks.
+  accuracy, priority inheritance and bands (also under preemption), FIFO
+  wake-ups next to a low-priority hog on every core, semaphores, condvars,
+  FP state across preemption, monotonic CPU time, SErrors unmasked, early
+  timer interrupts, saturated sleeps, and that threads are reaped without
+  leaks.
 - **OS tests** (`os/examples/os_test.rs`) check exit codes; writes to
   kernel memory, executing kernel code and undefined instructions killing
   only the process; isolation between processes; `sbrk`; preemption of a
   syscall-free loop; 32 processes over 4 cores; rejected ELF images; ASID
-  exhaustion. They also cover the file system, fd inheritance, pipe EOF and
-  `EPIPE`, `EINTR`, the line discipline, Ctrl-C and a whole shell session,
-  and check that frames and ASIDs come back to their baseline.
+  exhaustion; process, memory, file-system and pipe limits; pid
+  wrap-around. They also cover the file system, fd inheritance, pipe EOF
+  and `EPIPE`, `EINTR`, the line discipline, Ctrl-C (also racing with
+  `spawn`), job control and a whole shell session, and check that frames,
+  ASIDs and file-system usage come back to their baseline.
 - **Shell session** (`scripts/shell-session.py`) boots the real pt-os
   image and types into its serial port one character at a time. It
   covers pipes, `ls`, a background job and `wait`, redirects, a 3-stage
-  pipeline, `crash` (exactly one fault line), `;` and `&&`, `mandel`,
-  Ctrl-C on a running job and Ctrl-C during `wait`.
+  pipeline, `crash` (exactly one fault line), `;` and `&&`, `mandel`, the
+  read-only `/bin`, a background reader that must not take the shell's
+  input, `top` in raw mode, Ctrl-C on a running job and Ctrl-C during
+  `wait`.
 
 The test kernels exit QEMU through semihosting, so the exit status is the
 verdict. A watchdog in `scripts/qemu-run.sh` kills hangs, and a watchdog
