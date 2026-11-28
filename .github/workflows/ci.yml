@@ -56,7 +56,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        machine: [virt, virt-el2, raspi3b]
+        # virt-gicv3: the hvf build (GICv3, virtual timer, PSCI power-off)
+        # under TCG; on a Mac the same images run with `make test-hvf`.
+        machine: [virt, virt-el2, raspi3b, virt-gicv3]
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable

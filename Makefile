@@ -26,6 +26,7 @@
 #   make test FEATURES=slow-uart  run the tests with a UART as slow as a real one at 115200 baud
 #   make test-hvf        every suite on the Mac's own cores (-accel hvf: GICv3, virtual timer, EL1);
 #                        HVF_MACHINE=virt-gicv3 runs the same images under TCG
+#   make test-virt-gicv3 (and test-os-/test-shell-virt-gicv3) the hvf images under TCG, as in CI
 #   make demo-gif        record a shell session on QEMU virt and render docs/demo.gif (needs Pillow)
 
 CARGO        ?= cargo
@@ -57,6 +58,7 @@ export CARGO_PROFILE_RELEASE_OVERFLOW_CHECKS := true
 export CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS := true
 endif
 
+.PHONY: test-virt-gicv3 test-os-virt-gicv3 test-shell-virt-gicv3
 .PHONY: test-hvf test-threads-hvf test-os-hvf test-shell-hvf build/test-hvf.elf build/os-test-hvf.elf build/pt-os-hvf.elf
 .PHONY: all build user test test-threads test-os test-virt test-virt-el2 test-raspi3b \
         test-os-virt test-os-virt-el2 test-os-raspi3b test-shell test-shell-virt test-shell-virt-el2 \
@@ -223,6 +225,15 @@ test-shell-hvf: build/pt-os-hvf.elf
 	grep -q "$(SHELL_PASS)" build/shell-$(HVF_MACHINE).log
 
 test-hvf: test-threads-hvf test-os-hvf test-shell-hvf
+
+# The same images under TCG (GICv3, virtual timer, PSCI power-off): CI's
+# virt-gicv3 machine, so the hvf code paths are tested on every push.
+test-virt-gicv3:
+	$(MAKE) test-threads-hvf HVF_MACHINE=virt-gicv3
+test-os-virt-gicv3:
+	$(MAKE) test-os-hvf HVF_MACHINE=virt-gicv3
+test-shell-virt-gicv3:
+	$(MAKE) test-shell-hvf HVF_MACHINE=virt-gicv3
 
 # --- demo kernel ----------------------------------------------------------
 
