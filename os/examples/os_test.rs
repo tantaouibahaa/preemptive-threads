@@ -87,6 +87,7 @@ fn main() {
         ("procinfo", procinfo),
         ("console_line_discipline", console_line_discipline),
         ("console_two_readers", console_two_readers),
+        ("typeahead_survives_job_switch", typeahead_survives_job_switch),
         ("ctrl_c_kills_foreground", ctrl_c_kills_foreground),
         ("ctrl_c_races_spawn", ctrl_c_races_spawn),
         ("job_control", job_control),
@@ -633,6 +634,35 @@ fn console_line_discipline() -> TestResult {
     let echo = String::from_utf8_lossy(&echo).into_owned();
     ensure!(echo.contains("hellx\x08 \x08o w\x08 \x08"), "echo {:?}", echo);
     Ok(String::from("backspace/DEL, CR LF, Ctrl-D flush and EOF, Ctrl-U; echoed"))
+}
+
+/// A line typed while a job runs (shell typeahead) is still there when the
+/// foreground changes back: it used to be dropped, and the shell then read
+/// an empty line (found under HVF, where `sh` ran `rm` before the console
+/// thread had seen the Enter of the next line).
+fn typeahead_survives_job_switch() -> TestResult {
+    console::flush_input();
+    console::capture_start();
+    console::inject(b"exit 3");
+    let t = Instant::now();
+    while !String::from_utf8_lossy(&console::captured()).contains("exit 3") {
+        ensure!(t.elapsed() < Duration::from_secs(2), "no echo");
+        thread::sleep(Duration::from_millis(1));
+    }
+    // The job starts, then ends: the foreground moves twice.
+    let prev = console::set_foreground(4242);
+    console::set_foreground(prev);
+    console::inject(b"\r");
+    let mut buf = [0u8; 32];
+    let n = console::read(&mut buf, None).map_err(|e| format!("{:?}", e))?;
+    console::capture_stop();
+    let got = String::from_utf8_lossy(&buf[..n]).into_owned();
+    ensure!(got == "exit 3\n", "read {:?} after the foreground changed", got);
+    // Leaving raw mode still drops what raw mode had nothing to do with.
+    console::set_raw(true);
+    console::set_raw(false);
+    ensure!(console::available() == 0, "{} bytes left", console::available());
+    Ok(String::from("partial line kept across two foreground changes"))
 }
 
 fn ctrl_c_kills_foreground() -> TestResult {

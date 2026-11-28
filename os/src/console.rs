@@ -291,12 +291,15 @@ pub fn write(bytes: &[u8]) {
     preemptive_threads::console::write_bytes(bytes);
 }
 
-/// Switch between canonical (line) mode and raw mode. The partial line is
-/// dropped.
+/// Switch between canonical (line) mode and raw mode. A change of mode
+/// drops the partial line; setting the mode the console is already in
+/// keeps it (typeahead survives a job starting or ending).
 pub fn set_raw(raw: bool) {
     let mut inp = INPUT.lock();
-    inp.raw = raw;
-    inp.line.clear();
+    if inp.raw != raw {
+        inp.raw = raw;
+        inp.line.clear();
+    }
 }
 
 /// [`set_raw`] for process group `pgid`: waits (interruptibly) until it is
@@ -309,7 +312,8 @@ pub fn set_raw_as(raw: bool, pgid: Pid) -> Result<(), Errno> {
 
 /// Make process group `pgid` the foreground job (0 = none). Any change of
 /// the foreground puts the console back into canonical mode, in case the
-/// previous job left it raw. Returns the previous foreground group.
+/// previous job left it raw; a line being typed in canonical mode is kept.
+/// Returns the previous foreground group.
 pub fn set_foreground(pgid: Pid) -> Pid {
     set_foreground_by(pgid, 0)
 }
