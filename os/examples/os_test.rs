@@ -93,8 +93,10 @@ fn main() {
         ("spawn_after_killing_a_group_member", spawn_after_killing_a_group_member),
         ("job_control", job_control),
         ("shell_session", shell_session),
+        ("fuzz_syscalls", fuzz_syscalls),
         ("resources_back_to_baseline", resources_back_to_baseline),
     ];
+    let tests = selected(tests);
     *BASELINE.lock() = Some(pt_os::stats());
     let names: Vec<&'static str> = tests.iter().map(|t| t.0).collect();
     Builder::new().name("watchdog").priority(255).cpu(0).spawn(move || watchdog(names)).unwrap();
@@ -135,6 +137,20 @@ fn main() {
 }
 
 // --- helpers ---------------------------------------------------------------
+
+/// The tests to run: all of them, or those named in `PT_TESTS` at build
+/// time (comma separated), each repeated `PT_TEST_REPEAT` times.
+fn selected(all: &[Test]) -> Vec<Test> {
+    let repeat = option_env!("PT_TEST_REPEAT").and_then(|r| r.parse::<usize>().ok()).unwrap_or(1).max(1);
+    let only = option_env!("PT_TESTS").filter(|s| !s.is_empty());
+    let mut v = Vec::new();
+    for t in all.iter().filter(|t| only.is_none_or(|o| o.split(',').any(|n| n == t.0))) {
+        for _ in 0..repeat {
+            v.push(*t);
+        }
+    }
+    v
+}
 
 /// Where a test program lives: `/test/<name>` for the kernel-test
 /// programs, `/bin/<name>` for the userland.
@@ -897,6 +913,59 @@ fn shell_session() -> TestResult {
     console::capture_stop();
     ensure!(s == 3, "sh exit status {}", s);
     Ok(String::from("echo|wc, ls, primes & + wait, > and cat, 3-stage pipe, crash, ; and &&, Ctrl-C, exit 3"))
+}
+
+/// `/test/fuzz`: random and adversarial system calls from processes that
+/// never get to write anywhere but their own memory (see the program). The
+/// kernel must not panic, and everything the workers took must come back.
+/// `PT_FUZZ=<seed>,<rounds>,<calls>` at build time picks the campaign;
+/// the default is a short fixed one.
+fn fuzz_syscalls() -> TestResult {
+    let mut p = option_env!("PT_FUZZ").unwrap_or("1,4,1500").split(',');
+    let (seed, rounds, calls) = (p.next().unwrap_or("1"), p.next().unwrap_or("4"), p.next().unwrap_or("1500"));
+    let base = pt_os::stats();
+    let heap0 = pt::mem::heap_stats().used;
+    if let Some(args) = option_env!("PT_FUZZ_ARGS") {
+        // Any other mode of the program (debugging).
+        let a: Vec<&str> = args.split(' ').collect();
+        let (_, status, out) = run("fuzz", &a)?;
+        println!("{}", out);
+        ensure!(status == 0, "fuzz {} exited {}", args, status);
+        return Ok(format!("fuzz {}", args));
+    }
+    let (_, status, out) = run("fuzz", &[seed, rounds, calls])?;
+    // A worker may have switched the console to raw mode.
+    console::set_foreground(0);
+    console::set_raw(false);
+    ensure!(status == 0, "fuzz exited {}: {}", status, out);
+    let summary = out.lines().find(|l| l.starts_with("fuzz ok:")).ok_or_else(|| format!("no summary in {:?}", out))?;
+    // Orphans of killed workers (a short spin or sleep) finish on their
+    // own; a nested worker orphaned while blocked on its own pipe never
+    // does, so after a while whatever is left gets killed. Zombies left
+    // behind would be a kernel bug: nobody can reap them.
+    let t = Instant::now();
+    let mut leftovers = String::new();
+    loop {
+        let now = pt_os::stats();
+        if now == base {
+            break;
+        }
+        if t.elapsed() > Duration::from_secs(2) && leftovers.is_empty() {
+            for q in process::list() {
+                leftovers.push_str(&format!(" [pid {} {:?} parent {} state {}]", q.pid(), q.name(), q.parent(), q.state() as char));
+                ensure!(q.state() != b'Z', "zombie left after fuzzing:{}", leftovers);
+                let _ = process::kill(q.pid());
+            }
+            leftovers.push(' ');
+        }
+        ensure!(t.elapsed() < Duration::from_secs(5), "after fuzzing: baseline {:?}, now {:?};{}", base, now, leftovers);
+        thread::sleep(Duration::from_millis(10));
+    }
+    if let Some(cover) = out.lines().find(|l| l.starts_with("fuzz results")) {
+        println!("[fuzz] {}", cover);
+    }
+    let killed = if leftovers.trim().is_empty() { String::new() } else { format!(" (orphans killed:{})", leftovers.trim_end()) };
+    Ok(format!("{}; resources back to baseline{}; kernel heap {} -> {} B", summary, killed, heap0, pt::mem::heap_stats().used))
 }
 
 fn resources_back_to_baseline() -> TestResult {
