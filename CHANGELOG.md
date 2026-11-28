@@ -52,10 +52,10 @@ kernel and `user/` holds the programs.
   - `primes`, `mandel` (4 worker processes over pipes), `stress`,
     `crash`, `spin`, `sleep`, `rm`, `mkdir` and `hello`.
 - Tests:
-  - `os/examples/os_test.rs`, 28 OS tests: faults, isolation, ASIDs,
+  - `os/examples/os_test.rs`, 34 OS tests: faults, isolation, ASIDs,
     32 processes over 4 cores, process and file-system limits, VFS, pipes,
     `EINTR`, the line discipline, Ctrl-C, job control, a shell session,
-    and resources back at their baseline.
+    three fuzzers, and resources back at their baseline.
   - `scripts/shell-session.py`, 21 checks typed into the real serial
     port.
   - `make test` runs the thread tests, the OS tests and the shell session
@@ -84,6 +84,24 @@ kernel and `user/` holds the programs.
   a real one at 115200 baud, for the emulator.
 - Thread tests `console_write_keeps_irqs_on` and `memory_map`, and a check
   that no stray interrupt fired (`stray_irqs`).
+- `hvf` feature (`gicv3` + `timer-virt`) and `make test-hvf`: every suite
+  on the Mac's own cores under Apple's Hypervisor.framework (GICv3 driver,
+  EL1 virtual timer, `[exit] <status>` plus PSCI `SYSTEM_OFF` instead of
+  semihosting). `HVF_MACHINE=virt-gicv3` runs the same images under TCG.
+- Hostile test modes: `FEATURES=garbage-reset` (garbage in the EL1/EL2
+  registers and a pattern in all RAM before `_start`), `poison-heap`
+  (0xA5 on allocation, 0x5A on free), `stack-paint` (high-water marks of
+  every stack), `CHECKS=1` (overflow checks and debug assertions),
+  `QEMU_EXTRA` (e.g. `-icount shift=N`), and `scripts/campaign.sh` to boot
+  one suite many times.
+- Fuzzers in the OS tests, with fixed seeds in CI: `/test/fuzz` (random
+  and adversarial system calls from worker processes, resources checked
+  against the baseline), console input (random bytes typed into a live
+  shell with jobs running) and ELF images (mutated programs given to
+  `spawn`). `PT_TESTS`/`PT_TEST_REPEAT` select and repeat tests in both
+  test kernels.
+- `procinfo` reports the system call each process is in (`ProcInfo::syscall`).
+- CI also runs every suite on `virt-gicv3`: the `hvf` images under TCG.
 
 ### Changed
 - pt-os limits, so user programs cannot take the kernel down: file
@@ -108,6 +126,10 @@ kernel and `user/` holds the programs.
 - The README leads with pt-os. The library documentation is shorter,
   and the real-Pi guide includes `kernel_address=0x80000`.
 - The workspace crates are versioned 2.0.0.
+- Thread tests that count timer ticks compare with the core's own tick
+  rate just before (TCG on a busy host drops ticks); `sleep_accuracy`
+  checks wake-ups against each sleeper's real deadline and only calls a
+  sleep late if the cores kept ticking (`-icount` can jump the clock).
 
 ### Fixed
 - The thread test kernel's watchdog is disarmed before the verdict, so
@@ -150,6 +172,14 @@ kernel and `user/` holds the programs.
   counters).
 - Cortex-A53 erratum 835769 (the Pi Zero 2 W is r0p4): built with the
   `fix-cortex-a53-835769` target feature.
+- pt-os console: a line typed ahead while a job runs is no longer dropped
+  when the foreground changes (the shell then read an empty line; found
+  under HVF). When the console's session ends, its unread input is
+  dropped, so the next shell does not read the old one's typeahead or its
+  next Ctrl-D (found by the console input fuzz).
+- pt-os: killing one process of a group no longer makes `spawn` into that
+  group fail with `EINTR` until it has exited; only a kill of the whole
+  group (Ctrl-C) does (found by the system call fuzzer).
 
 ### Not yet verified
 - Real Raspberry Pi Zero 2 W hardware. Everything is verified on QEMU

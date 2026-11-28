@@ -78,9 +78,9 @@ Actions runs it on every push.
 
 | Machine | thread tests (`make test-threads`) | OS tests (`make test-os`) | shell session (`make test-shell`) |
 |---------|------------------|--------------|----------------|
-| QEMU `virt`, entered at EL1 (PSCI over HVC) | 24/24 | 28/28 | 21/21 checks |
-| QEMU `virt,virtualization=on`, entered at EL2 (EL2 to EL1 drop, PSCI over SMC) | 24/24 | 28/28 | 21/21 checks |
-| QEMU `raspi3b`, flat image released through the spin-table stub at EL2, like the Pi firmware | 24/24 | 28/28 | 21/21 checks |
+| QEMU `virt`, entered at EL1 (PSCI over HVC) | 24/24 | 34/34 | 21/21 checks |
+| QEMU `virt,virtualization=on`, entered at EL2 (EL2 to EL1 drop, PSCI over SMC) | 24/24 | 34/34 | 21/21 checks |
+| QEMU `raspi3b`, flat image released through the spin-table stub at EL2, like the Pi firmware | 24/24 | 34/34 | 21/21 checks |
 | Real Raspberry Pi Zero 2 W | verified on QEMU raspi3b; real Pi Zero 2 W pending | | |
 
 - **Thread tests** (`examples/test_kernel.rs`) check SMP boot,
@@ -97,8 +97,10 @@ Actions runs it on every push.
   exhaustion; process, memory, file-system and pipe limits; pid
   wrap-around. They also cover the file system, fd inheritance, pipe EOF
   and `EPIPE`, `EINTR`, the line discipline, Ctrl-C (also racing with
-  `spawn`), job control and a whole shell session, and check that frames,
-  ASIDs and file-system usage come back to their baseline.
+  `spawn`), job control and a whole shell session, and run three fuzzers
+  with fixed seeds (system calls, console input, ELF images). Finally they
+  check that frames, ASIDs and file-system usage come back to their
+  baseline.
 - **Shell session** (`scripts/shell-session.py`) boots the real pt-os
   image and types into its serial port one character at a time. It
   covers pipes, `ls`, a background job and `wait`, redirects, a 3-stage
@@ -106,6 +108,11 @@ Actions runs it on every push.
   read-only `/bin`, a background reader that must not take the shell's
   input, `top` in raw mode, Ctrl-C on a running job and Ctrl-C during
   `wait`.
+- **Hostile modes** run the same suites on the Mac's own cores (`make
+  test-hvf`), with garbage in the registers and RAM at reset, a poisoned
+  heap, overflow checks, painted stacks, a slow UART and other
+  instruction schedules: see
+  [docs/ARCHITECTURE.md, section 7](docs/ARCHITECTURE.md#7-testing).
 
 The test kernels exit QEMU through semihosting, so the exit status is the
 verdict. A watchdog in `scripts/qemu-run.sh` kills hangs, and a watchdog

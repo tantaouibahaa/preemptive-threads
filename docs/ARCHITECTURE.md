@@ -5,7 +5,8 @@ switching threads: the boot path, the memory map, the context layout, the
 interrupt flow and the SMP scheduler. Section 6 covers user processes
 (`os/`, the `pt-os` kernel): address spaces, EL0 entry and exit, the path
 of a system call, the file system, pipes, the console, the shell and the
-process lifecycle.
+process lifecycle. Section 7 covers the tests, the fuzzers and the hostile
+test modes.
 
 ## 1. Boot
 
@@ -667,7 +668,7 @@ killed, -2 Ctrl-C, -11 segfault, -4 illegal instruction, -7 alignment,
 ### Tests
 
 `os/examples/os_test.rs` (`make test-os`) unpacks the initrd plus the test
-programs from `user/tests/` (in `/test`) and runs 28 checks: exit codes
+programs from `user/tests/` (in `/test`) and runs 34 checks: exit codes
 through `wait` (low 8 bits), writes to kernel memory, executing kernel
 code and undefined instructions killing only the process, isolation
 (another process's heap address faults; the same VA maps to different
@@ -685,8 +686,11 @@ read, pipe write and sleep, `procinfo` through `ps`, the line discipline
 (bytes injected into the same queue the UART interrupt fills), two
 readers on the console, Ctrl-C, Ctrl-C racing with `spawn`, job control
 (`jobctl leader`: who may `setfg`, a background job waiting to switch raw
-mode, `spawn` groups, the child limit), a whole shell session, and finally
-the frame, ASID, process and file-system counts back at their baseline.
+mode, `spawn` groups, the child limit), typeahead kept across a job switch
+and dropped when the session ends, a spawn right after killing another
+member of the group, a whole shell session, the three fuzzers of
+section 7, and finally the frame, ASID, process and file-system counts
+back at their baseline.
 
 `scripts/shell-session.py` (`make test-shell`) boots the real pt-os image
 with QEMU's serial port on a pipe and types a session into it a character
@@ -703,3 +707,75 @@ speed (every step still checked) and saves the serial output with its
 timing as an asciicast; `scripts/cast2gif.py` replays it through a small
 terminal emulator into `docs/demo.gif`, the recording at the top of the
 README.
+
+## 7. Testing
+
+`make test` is the gate: the thread tests (`examples/test_kernel.rs`), the
+OS tests (`os/examples/os_test.rs`) and the shell session, each on QEMU
+`virt` (EL1), `virt-el2` (EL2 to EL1) and `raspi3b` (the Pi's flat image
+through the spin-table stub), as in CI. The OS tests include three fuzzers
+with fixed seeds, so CI runs a few seconds of each:
+
+* **System calls** (`user/tests/src/bin/fuzz.rs`, test `fuzz_syscalls`).
+  A master process runs workers one at a time. Each worker makes system
+  calls chosen by a seeded xorshift: numbers in and out of range, NULL,
+  kernel and MMIO addresses, unaligned pointers, buffers that run off the
+  end of the heap or into the guard page, huge and wrapping lengths,
+  random fds. It also runs structured sequences: file churn in `/tmp/fz`
+  until `ENOSPC`, pipe storms, chains of `cat` connected by pipes,
+  spawn/kill/wait storms (nested workers included), `sbrk` extremes, fd
+  juggling, tiny `readdir`/`getcwd` buffers. A worker only ever hands the
+  kernel memory it may lose (scratch with a margin behind it, two pages
+  at the end of its heap, the unused bottom of its stack), so it survives
+  unless the kernel is wrong. The master gives each worker a time budget,
+  removes what it left behind and prints which result (success or errno)
+  each system call returned. The test then checks that frames, ASIDs,
+  processes, file bytes, inodes and pipes are back at their baseline.
+* **Console input** (test `console_input_fuzz`). Random bytes (control
+  characters, lines over `LINE_MAX`, bursts of Ctrl-C, Ctrl-D and Ctrl-U)
+  are typed into a live shell while jobs run, including `cat` and `top`
+  (raw mode) in the foreground. A Ctrl-D that ends the shell starts a new
+  one. Afterwards `echo ok` must answer, and the console must be back in
+  canonical mode.
+* **ELF loader** (test `elf_fuzz`). Copies of real programs with flipped
+  header bytes, program-header fields set to boundary values, truncation,
+  trailing garbage and corrupted code are handed to `spawn`. Each one must
+  be refused or run (and exit, fault or be killed); nothing may hurt the
+  kernel.
+
+The seeds and sizes are build-time variables: `PT_FUZZ=<seed>,<workers>,<calls>`,
+`PT_CONSOLE_FUZZ=<seed>,<bursts>` and `PT_ELF_FUZZ=<seed>,<count>`.
+`PT_TESTS=<name>[,<name>...]` selects tests in either test kernel and
+`PT_TEST_REPEAT=<n>` repeats each of them, e.g.
+
+```sh
+PT_TESTS=fuzz_syscalls PT_FUZZ=42,50,5000 make test-os-virt
+PT_TESTS=fifo_wake_beats_low_hogs PT_TEST_REPEAT=200 make test-virt
+```
+
+Hostile modes, each a build option for every suite:
+
+| mode | how | what it shakes out |
+|------|-----|--------------------|
+| real cores | `make test-hvf` (Apple silicon: `-accel hvf -cpu host`, GICv3, the EL1 virtual timer, EL1 entry; feature `hvf`) | missing barriers and ordering bugs that TCG's mostly sequential execution hides, real timing |
+| slow UART | `FEATURES=slow-uart` | code that only works because QEMU's UART is instant |
+| garbage reset | `FEATURES=garbage-reset` | anything that relies on QEMU's zeroed registers or RAM: a stub before `_start` fills the EL1 and EL2 registers the kernel must write with garbage, and all RAM from `.bss` to the end with a pattern (`arch::garbage`); run it on `virt-el2` and `raspi3b` |
+| heap poisoning | `FEATURES=poison-heap` | reads of uninitialised or freed heap memory (0xA5 on allocation, 0x5A on free) |
+| debug kernel | `CHECKS=1` | integer overflows and failed `debug_assert!`s, in the kernels and the user programs |
+| stack painting | `FEATURES=stack-paint` | stack margins: the test kernels print the high-water mark of every IRQ, boot (idle), thread and process kernel stack, flagging any over half full |
+| interleavings | `QEMU_EXTRA="-icount shift=N"` | other, reproducible instruction schedules under TCG |
+| invalid MMIO | `QEMU_EXTRA="-d guest_errors,unimp -D <log>"` | accesses QEMU considers invalid or unimplemented |
+
+Features combine (`FEATURES=garbage-reset,poison-heap`). `make
+test-virt-gicv3` (and `test-os-`/`test-shell-virt-gicv3`) runs the HVF
+images under TCG; CI does so on every push, so the GICv3 driver, the
+virtual timer and the PSCI power-off stay tested.
+
+Timing checks are written for emulators that are not exact: TCG on a busy
+host can deliver well under one timer tick per millisecond, and `-icount`
+can move the clock ahead with no ticks in between. Tests that count ticks
+compare with the same core's rate measured just before, and
+`sleep_accuracy` only calls a sleep late if the cores kept ticking. `scripts/campaign.sh <threads|os|shell>
+<machine> <kernel> <runs> <dir>` boots one suite many times in a row, one
+QEMU at a time, counts passes, failures and timeouts, and keeps the log of
+every failing run.

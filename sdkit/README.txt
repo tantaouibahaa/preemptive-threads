@@ -10,7 +10,7 @@ and five kernels, booted in this order:
   uart0.img    serial + ACT LED check, no MMU, no OS            STAGE 0
   test8.img    thread test suite (24 tests)                      STAGE 1
   kernel8.img  threading demo (LED + worker lines)               STAGE 1
-  ostest8.img  pt-os test suite (28 tests)                       STAGE 2
+  ostest8.img  pt-os test suite (34 tests)                       STAGE 2
   ptos8.img    pt-os, the full OS with its shell                 STAGE 2
 None of them uses semihosting: a test kernel prints its verdict and then
 halts, it does not try to power off. None uses AES/SHA instructions (the
@@ -75,7 +75,7 @@ Same card, same wiring, same screen session.
 
 1. Set  kernel=ostest8.img  and power-cycle. After a few seconds it should
    end with:
-     ALL 28 OS TESTS PASSED on 4 cores
+     ALL 34 OS TESTS PASSED on 4 cores
    then stay silent (the cores halt). Paste the whole output.
 
 2. Set  kernel=ptos8.img  and power-cycle. You should see:
