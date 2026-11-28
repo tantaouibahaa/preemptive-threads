@@ -81,6 +81,7 @@ fn main() {
         ("sleep_accuracy", sleep_accuracy),
         ("all_cores_ran_threads", all_cores_ran_threads),
         ("priority_inheritance", priority_inheritance),
+        ("pi_boost_while_preempted", pi_boost_while_preempted),
         ("priority_bands", priority_bands),
         ("fifo_policy", fifo_policy),
         ("fifo_wake_beats_low_hogs", fifo_wake_beats_low_hogs),
@@ -389,6 +390,57 @@ fn priority_inheritance() -> TestResult {
     ensure!(boosted == priority::HIGH, "L ran at max priority {} (expected {})", boosted, priority::HIGH);
     ensure!(l_priority_restored(), "L priority not restored");
     Ok(format!("L boosted {}->{} while H waited", priority::LOW, boosted))
+}
+
+/// Priority inheritance under fire: LOW L (core 1) keeps taking a mutex
+/// that HIGH H (core 2) wants, while NORMAL M (core 1) keeps waking up and
+/// preempting L, and then spins for as long as H is waiting. Every boost
+/// of L races with L being preempted and re-queued; a boost that lands in
+/// the old band leaves L behind M and H waiting for M's 100 ms cap.
+fn pi_boost_while_preempted() -> TestResult {
+    static LOCK: Mutex<u64> = Mutex::new(0);
+    static STOP: AtomicBool = AtomicBool::new(false);
+    static H_WANTS: AtomicBool = AtomicBool::new(false);
+    const RUN_FOR: Duration = Duration::from_millis(300);
+    const BOUND: Duration = Duration::from_millis(50);
+    STOP.store(false, Ordering::Release);
+    let l = Builder::new().name("L").cpu(1).priority(priority::LOW).spawn(|| {
+        while !STOP.load(Ordering::Acquire) {
+            let mut g = LOCK.lock();
+            spin_work(300);
+            *g += 1;
+        }
+    }).unwrap();
+    let m = Builder::new().name("M").cpu(1).priority(priority::NORMAL).spawn(|| {
+        while !STOP.load(Ordering::Acquire) {
+            thread::sleep(Duration::from_millis(1));
+            let t = Instant::now();
+            while H_WANTS.load(Ordering::Acquire) && t.elapsed() < Duration::from_millis(100) {
+                spin_work(50);
+            }
+        }
+    }).unwrap();
+    let h = Builder::new().name("H").cpu(2).priority(priority::HIGH).spawn(|| {
+        let t0 = Instant::now();
+        let (mut n, mut worst) = (0u32, Duration::ZERO);
+        while t0.elapsed() < RUN_FOR {
+            H_WANTS.store(true, Ordering::Release);
+            let t = Instant::now();
+            let g = LOCK.lock();
+            H_WANTS.store(false, Ordering::Release);
+            worst = worst.max(t.elapsed());
+            drop(g);
+            n += 1;
+            spin_work(500);
+        }
+        (n, worst)
+    }).unwrap();
+    let (n, worst) = h.join();
+    STOP.store(true, Ordering::Release);
+    l.join();
+    m.join();
+    ensure!(worst < BOUND, "H waited {} us for the lock (boost of preempted L lost?)", worst.as_micros());
+    Ok(format!("{} contended locks, worst wait {} us", n, worst.as_micros()))
 }
 
 fn l_priority_restored() -> bool {

@@ -164,8 +164,11 @@ unsafe impl Send for Tcb {}
 
 impl Tcb {
     /// Effective priority (including priority inheritance boosts).
+    ///
+    /// SeqCst: queueing stores `rq_cpu` and then reads this, a boost stores
+    /// this and then reads `rq_cpu` (see [`set_effective_priority`]).
     pub fn priority(&self) -> u8 {
-        self.prio.load(Ordering::Relaxed)
+        self.prio.load(Ordering::SeqCst)
     }
 
     /// Priority the thread was created with (or last set to).
@@ -453,39 +456,53 @@ pub(crate) fn wake(t: Arc<Tcb>) -> bool {
 
 /// Change a thread's effective priority, moving it between bands if it is
 /// queued (used by priority inheritance).
+///
+/// Serialised with queueing and picking by the run-queue locks. The new
+/// priority is stored (SeqCst) before `rq_cpu` and `last_cpu` are read;
+/// every enqueue stores `rq_cpu` and every pick stores `last_cpu` (SeqCst,
+/// under the lock) before reading the priority. So either the enqueue or
+/// pick sees the new priority, or we see where it went and fix up its band
+/// (or the priority its core publishes) under that core's lock.
 pub(crate) fn set_effective_priority(t: &Arc<Tcb>, prio: u8) {
-    let old = t.prio.swap(prio, Ordering::Relaxed);
+    let old = t.prio.swap(prio, Ordering::SeqCst);
     if old == prio {
         return;
     }
-    match t.state.load(Ordering::Acquire) {
-        READY => {
-            let cpu = t.rq_cpu.load(Ordering::Relaxed);
-            let moved = {
-                let mut rq = PERCPU[cpu].rq.lock();
-                if rq.remove(t) {
-                    rq.push(t.clone());
-                    true
-                } else {
-                    false
-                }
-            };
-            if moved {
-                maybe_preempt(cpu, prio);
+    // Queued: move it to the new band. Re-check `rq_cpu` under the lock, in
+    // case it was being queued somewhere else meanwhile.
+    loop {
+        let cpu = t.rq_cpu.load(Ordering::SeqCst);
+        let c = &PERCPU[cpu];
+        let mut rq = c.rq.lock();
+        if t.rq_cpu.load(Ordering::SeqCst) != cpu {
+            continue;
+        }
+        if rq.remove(t) {
+            rq.push(t.clone());
+            let preempt = should_preempt(c, prio);
+            drop(rq);
+            if preempt {
+                kick(cpu);
             }
         }
-        RUNNING => {
-            let cpu = t.last_cpu.load(Ordering::Relaxed);
-            PERCPU[cpu].current_prio.store(prio, Ordering::Relaxed);
+        break;
+    }
+    // Running: update what its core publishes, if it is still the one
+    // running there.
+    let cpu = t.last_cpu.load(Ordering::SeqCst);
+    let c = &PERCPU[cpu];
+    let preempt = {
+        let rq = c.rq.lock();
+        if c.current_tid.load(Ordering::Relaxed) == t.id.0 {
+            c.current_prio.store(prio, Ordering::Relaxed);
             // Dropping a boost may leave a higher band waiting on that core.
-            if prio < old {
-                let top = PERCPU[cpu].rq.lock().top_band();
-                if top.is_some_and(|b| b > band(prio)) {
-                    kick(cpu);
-                }
-            }
+            prio < old && rq.top_band().is_some_and(|b| b > band(prio))
+        } else {
+            false
         }
-        _ => {}
+    };
+    if preempt {
+        kick(cpu);
     }
 }
 
@@ -504,6 +521,8 @@ pub(crate) fn set_base_priority(t: &Arc<Tcb>, prio: u8) {
 /// Publish what `cpu` is about to run, for [`should_preempt`]. Called with
 /// `cpu.rq` locked.
 fn publish_current(cpu: &PerCpu, t: &Tcb) {
+    // Before reading the priority: see `set_effective_priority`.
+    t.last_cpu.store(cpu.id, Ordering::SeqCst);
     cpu.current_prio.store(t.priority(), Ordering::Relaxed);
     cpu.current_tid.store(t.id.0, Ordering::Relaxed);
     cpu.is_idle.store(t.is_idle, Ordering::Relaxed);
@@ -604,7 +623,6 @@ fn schedule_impl(preempting: bool) {
     next.switched_in.store(now, Ordering::Relaxed);
     next.on_cpu.store(true, Ordering::Relaxed);
     next.set_state(RUNNING);
-    next.last_cpu.store(cpu.id, Ordering::Relaxed);
     next.cpus_ran.fetch_or(1 << cpu.id, Ordering::Relaxed);
     next.slice_left.store(TIME_SLICE.load(Ordering::Relaxed), Ordering::Relaxed);
     cpu.switches.fetch_add(1, Ordering::Relaxed);
