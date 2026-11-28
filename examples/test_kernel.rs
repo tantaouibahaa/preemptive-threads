@@ -751,16 +751,29 @@ fn console_write_keeps_irqs_on() -> TestResult {
             text.resize(text.len() + 60, b'-');
             text.push(b'\n');
         }
+        // This core's tick rate first: QEMU's TCG often delivers well under
+        // one tick per millisecond on a loaded host (HVF and hardware: one).
+        let base = pt::stats().cpus[2].ticks;
+        spin_for(Duration::from_millis(10));
+        let base = pt::stats().cpus[2].ticks - base;
         let ticks = pt::stats().cpus[2].ticks;
         let t0 = Instant::now();
         pt::console::write_bytes(&text);
-        (text.len(), t0.elapsed(), pt::stats().cpus[2].ticks - ticks)
+        (text.len(), t0.elapsed(), pt::stats().cpus[2].ticks - ticks, base)
     }).unwrap();
-    let (len, took, ticks) = h.join();
+    let (len, took, ticks, base) = h.join();
     let ms = took.as_millis() as u64;
-    // Half the ideal tick count, with slack for the first and last tick.
-    ensure!(ticks * 2 + 4 >= ms, "{} B took {} ms but cpu2 took only {} ticks: IRQs were masked", len, ms, ticks);
-    Ok(format!("{} B in {} ms, cpu2 ticks +{}", len, ms, ticks))
+    // Half the tick count at the rate measured before, with slack for the
+    // first and last tick: masked IRQs would give next to none.
+    ensure!(
+        ticks * 2 + 4 >= ms * base.min(10) / 10,
+        "{} B took {} ms but cpu2 took only {} ticks ({} in 10 ms before): IRQs were masked",
+        len,
+        ms,
+        ticks,
+        base
+    );
+    Ok(format!("{} B in {} ms, cpu2 ticks +{} ({} in 10 ms before)", len, ms, ticks, base))
 }
 
 /// The identity map covers the kernel and all of the RAM the frame
@@ -865,6 +878,11 @@ fn serror_unmasked() -> TestResult {
 fn early_timer_irq_ignored() -> TestResult {
     const CPU: usize = 2;
     let h = Builder::new().cpu(CPU).spawn(|| {
+        // This core's tick rate before: under TCG it is often well below
+        // one per millisecond (HVF and hardware: one per millisecond).
+        let base = pt::stats().cpus[CPU].ticks;
+        spin_for(Duration::from_millis(50));
+        let base = pt::stats().cpus[CPU].ticks - base;
         let before = pt::stats().cpus[CPU].ticks;
         let t0 = Instant::now();
         for _ in 0..200 {
@@ -879,14 +897,15 @@ fn early_timer_irq_ignored() -> TestResult {
         let early = pt::stats().cpus[CPU].ticks - before;
         // The real tick still comes.
         let mid = pt::stats().cpus[CPU].ticks;
-        spin_for(Duration::from_millis(10));
-        (early, took, pt::stats().cpus[CPU].ticks - mid)
+        spin_for(Duration::from_millis(50));
+        (early, took, pt::stats().cpus[CPU].ticks - mid, base)
     }).unwrap();
-    let (ticks, took, later) = h.join();
+    let (ticks, took, later, base) = h.join();
     let ms = took.as_millis() as u64;
     ensure!(ticks <= ms + 2, "200 early timer IRQs in {} ms counted as {} ticks", ms, ticks);
-    ensure!(later >= 5, "only {} ticks in the 10 ms after the early IRQs", later);
-    Ok(format!("200 early IRQs in {} ms: {} ticks; then {} ticks in 10 ms", ms, ticks, later))
+    // The real tick keeps coming, at about the rate it came before.
+    ensure!(later >= 1 && later * 2 >= base, "only {} ticks in the 50 ms after the early IRQs ({} before)", later, base);
+    Ok(format!("200 early IRQs in {} ms: {} ticks; then {} ticks in 50 ms ({} before)", ms, ticks, later, base))
 }
 
 /// A sleep whose deadline is past the end of the counter means "forever"
