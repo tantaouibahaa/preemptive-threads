@@ -41,7 +41,22 @@ fn kernel_main() -> ! {
 
 static CURRENT_TEST: AtomicUsize = AtomicUsize::new(0);
 static TEST_STARTED: AtomicU64 = AtomicU64::new(0);
-const TEST_DEADLINE: Duration = Duration::from_secs(30);
+/// Per test; `PT_TEST_DEADLINE_S` at build time for long fuzz campaigns.
+const TEST_DEADLINE: Duration = Duration::from_secs(match option_env!("PT_TEST_DEADLINE_S") {
+    Some(s) => parse_secs(s),
+    None => 30,
+});
+
+const fn parse_secs(s: &str) -> u64 {
+    let b = s.as_bytes();
+    let mut v = 0;
+    let mut i = 0;
+    while i < b.len() {
+        v = v * 10 + (b[i] - b'0') as u64;
+        i += 1;
+    }
+    v
+}
 
 fn watchdog(names: Vec<&'static str>) {
     loop {
@@ -1030,6 +1045,10 @@ fn fuzz_syscalls() -> TestResult {
 struct Rng(u64);
 
 impl Rng {
+    /// Distinct, non-zero states for distinct seeds.
+    fn new(seed: u64) -> Self {
+        Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1)
+    }
     fn next(&mut self) -> u64 {
         self.0 ^= self.0 << 13;
         self.0 ^= self.0 >> 7;
@@ -1114,7 +1133,7 @@ fn start_shell() -> Result<Pid, String> {
 /// `PT_CONSOLE_FUZZ=<seed>,<bursts>` at build time picks the campaign.
 fn console_input_fuzz() -> TestResult {
     let (seed, bursts) = fuzz_env(option_env!("PT_CONSOLE_FUZZ"), 7, 40);
-    let mut rng = Rng(seed | 1);
+    let mut rng = Rng::new(seed);
     let base = pt_os::stats();
     let (root0, tmp0) = (list_dir("/"), list_dir("/tmp"));
     console::flush_input();
@@ -1249,7 +1268,7 @@ fn console_input_fuzz() -> TestResult {
 /// kernel, and everything comes back. `PT_ELF_FUZZ=<seed>,<count>`.
 fn elf_fuzz() -> TestResult {
     let (seed, count) = fuzz_env(option_env!("PT_ELF_FUZZ"), 5, 200);
-    let mut rng = Rng(seed | 1);
+    let mut rng = Rng::new(seed);
     let base = pt_os::stats();
     let progs: Vec<Vec<u8>> = ["/bin/hello", "/test/syscalls", "/bin/echo", "/test/regs"]
         .iter()

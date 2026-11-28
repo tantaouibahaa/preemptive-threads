@@ -145,7 +145,7 @@ fn master(seed: u64, rounds: u64, calls: u64) -> i32 {
     let (mut ok, mut timeouts, mut died, mut faults, mut total, mut broken) = (0, 0, 0, 0, 0u64, 0);
     let t0 = ulib::uptime_ns();
     for r in 0..rounds {
-        let s = seed.wrapping_mul(1_000_003).wrapping_add(r) | 1;
+        let s = seed.wrapping_mul(1_000_003).wrapping_add(r);
         let argv = ["fuzz", "worker", &format!("{}", s), &format!("{}", calls), "0"];
         let attr = SpawnAttr::new().only_mapped_fds().group(0);
         let pid = match ulib::spawn_path("/test/fuzz", &argv, Some(&attr)) {
@@ -310,7 +310,7 @@ impl Worker {
         let cur = ulib::sbrk(0) as u64;
         ulib::sbrk((edge + 2 * PAGE - cur) as i64);
         let brk = ulib::sbrk(0) as u64;
-        Self { rng: Rng(seed | 1), depth, seed, scratch, edge, brk, children: [0; 64], nchildren: 0, seen: [0; NSYS], calls: 0, no_fds: SpawnAttr::new().only_mapped_fds() }
+        Self { rng: Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1), depth, seed, scratch, edge, brk, children: [0; 64], nchildren: 0, seen: [0; NSYS], calls: 0, no_fds: SpawnAttr::new().only_mapped_fds() }
     }
 
     /// One system call, recording what it returned.
