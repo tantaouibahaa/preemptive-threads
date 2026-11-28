@@ -49,7 +49,8 @@ impl Builder {
         self
     }
 
-    /// Pin the thread to core `cpu`.
+    /// Pin the thread to core `cpu`. Spawning fails with
+    /// [`SpawnError::InvalidCpu`] unless that core is online.
     pub fn cpu(mut self, cpu: usize) -> Self {
         self.cpu = Some(cpu);
         self

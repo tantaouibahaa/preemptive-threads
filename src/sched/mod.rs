@@ -250,7 +250,8 @@ pub(crate) struct NewThread {
 pub(crate) fn create_thread(p: NewThread, f: StartFn) -> Result<Arc<Tcb>, crate::errors::SpawnError> {
     use crate::errors::SpawnError;
     if let Some(c) = p.cpu {
-        if c >= MAX_CPUS {
+        // A thread pinned to a core that is not online would never run.
+        if c >= MAX_CPUS || !PERCPU[c].online.load(Ordering::Acquire) {
             return Err(SpawnError::InvalidCpu);
         }
     }

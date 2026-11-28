@@ -7,7 +7,7 @@ use core::fmt;
 pub enum SpawnError {
     /// No memory for the stack or control block.
     OutOfMemory,
-    /// The requested CPU affinity does not name a core.
+    /// The requested CPU affinity does not name a core that is online.
     InvalidCpu,
 }
 
