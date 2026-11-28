@@ -151,6 +151,14 @@ def run(s, demo):
     check("; and &&", "echo one; grep zzz /etc/motd && echo no ; echo two && echo three",
           r"\none\ntwo\nthree\n$")
     check("mandel", "mandel", r"(?s)@@@@.*\nmandel: 78x32, 150000 iterations, 4 workers .* ms\n$", 60)
+    check("read-only /bin", "rm /bin/hello", r"rm: /bin/hello: read-only file system\n")
+    # A background job that reads the console waits for its turn instead
+    # of taking the shell's input; raw mode works for the foreground job.
+    out = s.command("cat &", r"\[pid (\d+)\] started", "cat &")
+    cat = re.search(r"\[pid (\d+)\] started", out).group(1)
+    check("background reader waits", "echo fg ok", r"\nfg ok\n$")
+    check("top in the foreground", "top -n 1", r"cpu0")
+    check("kill background reader", f"kill {cat}; wait", rf"\[pid {cat}\] killed\n")
 
     # Ctrl-C a long-running foreground job.
     # (Ctrl-C again if the first one came before the shell started the job.)
