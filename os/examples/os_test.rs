@@ -95,6 +95,8 @@ fn main() {
         ("job_control", job_control),
         ("shell_session", shell_session),
         ("fuzz_syscalls", fuzz_syscalls),
+        ("console_input_fuzz", console_input_fuzz),
+        ("elf_fuzz", elf_fuzz),
         ("resources_back_to_baseline", resources_back_to_baseline),
     ];
     let tests = selected(tests);
@@ -683,18 +685,6 @@ fn typeahead_survives_job_switch() -> TestResult {
     Ok(String::from("partial line kept across two foreground changes"))
 }
 
-/// Start `sh` on the console as its session leader and wait for a prompt.
-fn start_shell() -> Result<Pid, String> {
-    let mark = console::captured().len();
-    let sh = spawn_with("/bin/sh", &[], SpawnOptions { files: Some(FdTable::console()), console_session: true, ..Default::default() })?;
-    let t = Instant::now();
-    while !String::from_utf8_lossy(&console::captured()[mark..]).contains("pt-os> ") {
-        ensure!(t.elapsed() < Duration::from_secs(5), "no prompt from sh");
-        thread::sleep(Duration::from_millis(5));
-    }
-    Ok(sh)
-}
-
 /// Input left over when the console's session ends (typed ahead for the
 /// shell, Ctrl-Ds after the one that ended it) is dropped: it used to be
 /// read by the next shell, which then ended at once on the next Ctrl-D, and
@@ -1003,6 +993,332 @@ fn fuzz_syscalls() -> TestResult {
     }
     let killed = if leftovers.trim().is_empty() { String::new() } else { format!(" (orphans killed:{})", leftovers.trim_end()) };
     Ok(format!("{}; resources back to baseline{}; kernel heap {} -> {} B", summary, killed, heap0, pt::mem::heap_stats().used))
+}
+
+/// Seeded xorshift for the kernel-side fuzz tests.
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0.wrapping_mul(0x2545_f491_4f6c_dd1d)
+    }
+    fn below(&mut self, n: u64) -> u64 {
+        self.next() % n.max(1)
+    }
+}
+
+/// `<seed>,<count>` from a build-time variable, or the defaults.
+fn fuzz_env(v: Option<&str>, seed: u64, count: u64) -> (u64, u64) {
+    let mut it = v.unwrap_or("").split(',').map(|x| x.parse::<u64>().ok());
+    (it.next().flatten().unwrap_or(seed), it.next().flatten().unwrap_or(count))
+}
+
+/// Wait until every process but `keep` is gone (orphaned jobs finish or
+/// are killed after `grace`).
+fn reap_leftovers(keep: &[Pid], grace: Duration) -> Result<usize, String> {
+    let t = Instant::now();
+    let mut killed = 0;
+    loop {
+        let left: Vec<Pid> = process::list().iter().map(|q| q.pid()).filter(|p| !keep.contains(p)).collect();
+        if left.is_empty() {
+            return Ok(killed);
+        }
+        if t.elapsed() > grace {
+            for &p in &left {
+                if process::find(p).is_some_and(|q| q.status().is_none()) {
+                    let _ = process::kill(p);
+                    killed += 1;
+                }
+            }
+        }
+        for &p in &left {
+            // Zombies of kernel-spawned processes are ours to reap.
+            if process::find(p).is_some_and(|q| q.parent() == 0 && q.status().is_some()) {
+                let _ = pt_os::process::wait_child(0, Some(p), false, true);
+            }
+        }
+        ensure!(t.elapsed() < grace + Duration::from_secs(5), "processes left: {:?}", left);
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// Names in directory `dir` (empty if it cannot be read).
+fn list_dir(dir: &str) -> Vec<String> {
+    let mut v = Vec::new();
+    if let Ok(f) = vfs::open(dir, vfs::flags::READ) {
+        while let Ok(Some((_, name))) = f.readdir() {
+            v.push(name);
+        }
+    }
+    v
+}
+
+/// Remove `path` and everything below it.
+fn remove_tree(path: &str) {
+    for n in list_dir(path) {
+        remove_tree(&format!("{}/{}", path.trim_end_matches('/'), n));
+    }
+    let _ = vfs::unlink(path);
+}
+
+/// Start `sh` on the console as its session leader and wait for a prompt.
+fn start_shell() -> Result<Pid, String> {
+    let mark = console::captured().len();
+    let sh = spawn_with("/bin/sh", &[], SpawnOptions { files: Some(FdTable::console()), console_session: true, ..Default::default() })?;
+    let t = Instant::now();
+    while !String::from_utf8_lossy(&console::captured()[mark..]).contains("pt-os> ") {
+        ensure!(t.elapsed() < Duration::from_secs(5), "no prompt from sh");
+        thread::sleep(Duration::from_millis(5));
+    }
+    Ok(sh)
+}
+
+/// Random keyboard input (control characters, overlong lines, bursts of
+/// Ctrl-C, Ctrl-D and Ctrl-U, raw-mode jobs) typed into a live shell with
+/// jobs running. Afterwards the shell (restarted if a Ctrl-D ended it)
+/// still runs `echo ok`, and the console is not left in raw mode.
+/// `PT_CONSOLE_FUZZ=<seed>,<bursts>` at build time picks the campaign.
+fn console_input_fuzz() -> TestResult {
+    let (seed, bursts) = fuzz_env(option_env!("PT_CONSOLE_FUZZ"), 7, 40);
+    let mut rng = Rng(seed | 1);
+    let base = pt_os::stats();
+    let (root0, tmp0) = (list_dir("/"), list_dir("/tmp"));
+    console::flush_input();
+    console::capture_start();
+    let mut sh = start_shell()?;
+    let (mut restarts, mut bytes) = (0, 0usize);
+    const JOBS: [&[u8]; 6] = [b"spin 200 &\r", b"top -n 2\r", b"cat\r", b"sleep 1 &\r", b"cat | wc\r", b"primes 3000 &\r"];
+    for _ in 0..bursts {
+        if rng.below(3) == 0 {
+            let job = JOBS[rng.below(JOBS.len() as u64) as usize];
+            console::inject(job);
+            bytes += job.len();
+        }
+        let mut b: Vec<u8> = Vec::new();
+        let n = if rng.below(8) == 0 { 1100 + rng.below(1500) } else { rng.below(120) };
+        for _ in 0..n {
+            b.push(match rng.below(16) {
+                0 => 0x03,                     // Ctrl-C
+                1 if rng.below(8) == 0 => 0x04, // Ctrl-D (ends the shell on an empty line)
+                1 => b'x',
+                2 => 0x15,                     // Ctrl-U
+                3 => b'\r',
+                4 => b'\n',
+                5 => 0x7f,                     // DEL
+                6 => 0x08,                     // backspace
+                7 => rng.below(32) as u8,      // any control character
+                8 => 0x80 + rng.below(128) as u8,
+                _ => 0x20 + rng.below(95) as u8, // printable
+            });
+        }
+        if rng.below(10) == 0 {
+            b.extend_from_slice(&[0x03; 8]); // a burst of Ctrl-C
+        }
+        console::inject(&b);
+        bytes += b.len();
+        thread::sleep(Duration::from_millis(rng.below(15)));
+        // Ctrl-D on an empty line ends the shell, as it should: start a
+        // new one (its session's jobs are orphans now).
+        if process::find(sh).is_some_and(|q| q.status().is_some()) {
+            wait(sh)?;
+            sh = start_shell()?;
+            restarts += 1;
+        }
+    }
+    // Back to a known state: kill the foreground job, drop the line.
+    let mut tries = 0;
+    let ok = loop {
+        tries += 1;
+        console::inject(b"\x03");
+        thread::sleep(Duration::from_millis(300));
+        if process::find(sh).is_some_and(|q| q.status().is_some()) {
+            wait(sh)?;
+            sh = start_shell()?;
+            restarts += 1;
+        }
+        let procs: Vec<String> =
+            process::list().iter().map(|q| format!("{}:{}:{}:{}:{}", q.pid(), q.pgid(), q.name(), q.state() as char, q.syscall())).collect();
+        if tries > 1 {
+            println!("[console fuzz] try {}: raw {} fg {} session {} procs {:?}", tries, console::is_raw(), console::foreground(), console::session(), procs);
+        }
+        console::inject(b"\x15");
+        let mark = console::captured().len();
+        console::inject(b"echo ok\r");
+        let t = Instant::now();
+        let mut seen = false;
+        while t.elapsed() < Duration::from_secs(3) {
+            if String::from_utf8_lossy(&console::captured()[mark..]).contains("\nok\n") {
+                seen = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        if seen || tries == 3 {
+            break seen;
+        }
+    };
+    let raw = console::is_raw();
+    let tail = {
+        let all = console::captured();
+        String::from_utf8_lossy(&all[all.len().saturating_sub(600)..]).into_owned()
+    };
+    let procs: Vec<String> =
+        process::list().iter().map(|q| format!("{}:{}:{}:{}", q.pid(), q.name(), q.state() as char, q.syscall())).collect();
+    if !ok {
+        println!("[console fuzz] rx pending {}, queued {}", console::rx_pending(), console::queued());
+        pt::sched::dump_state();
+    }
+    console::inject(b"exit 0\r");
+    let st = wait(sh)?;
+    let killed = reap_leftovers(&[], Duration::from_secs(3))?;
+    console::capture_stop();
+    console::set_foreground(0);
+    console::flush_input();
+    ensure!(
+        ok,
+        "`echo ok` got no answer after {} bursts ({} bytes, {} shell restarts); fg {} raw {} procs {:?}; output ends {:?}",
+        bursts,
+        bytes,
+        restarts,
+        console::foreground(),
+        raw,
+        procs,
+        tail
+    );
+    ensure!(!raw, "console left in raw mode");
+    ensure!(st == 0, "sh exit status {}", st);
+    // Random typing runs `> name` redirects: remove what they made.
+    let mut made = 0;
+    for (dir, before) in [("/", &root0), ("/tmp", &tmp0)] {
+        for n in list_dir(dir).into_iter().filter(|n| !before.contains(n)) {
+            remove_tree(&format!("{}/{}", dir.trim_end_matches('/'), n));
+            made += 1;
+        }
+    }
+    let now = pt_os::stats();
+    ensure!(now == base, "after console fuzzing: baseline {:?}, now {:?}", base, now);
+    Ok(format!(
+        "seed {}: {} bursts, {} bytes, {} shell restarts (Ctrl-D), {} leftover jobs killed; echo ok on try {}, canonical mode; {} files made by redirects",
+        seed,
+        bursts,
+        bytes,
+        restarts,
+        killed,
+        tries,
+        made
+    ))
+}
+
+/// Mutated copies of real programs (header fields, program headers,
+/// sizes, flags, entry, truncation, flipped bytes) given to `spawn`: each
+/// is refused or runs (and exits, faults or is killed); none hurts the
+/// kernel, and everything comes back. `PT_ELF_FUZZ=<seed>,<count>`.
+fn elf_fuzz() -> TestResult {
+    let (seed, count) = fuzz_env(option_env!("PT_ELF_FUZZ"), 5, 200);
+    let mut rng = Rng(seed | 1);
+    let base = pt_os::stats();
+    let progs: Vec<Vec<u8>> = ["/bin/hello", "/test/syscalls", "/bin/echo", "/test/regs"]
+        .iter()
+        .map(|p| vfs::read_file(p).map_err(|e| format!("{}: {:?}", p, e)))
+        .collect::<Result<_, _>>()?;
+    const VALUES: [u64; 14] = [
+        0,
+        1,
+        0xfff,
+        0x1000,
+        0x8_0000,
+        0x4008_0000,
+        0x40_0000_0000,
+        0x40_0010_0000,
+        0x40_0010_0001,
+        0x40_ffff_f000,
+        0x41_0000_0000,
+        u64::MAX,
+        u64::MAX - 0xfff,
+        1 << 63,
+    ];
+    let (mut refused, mut exited, mut faulted, mut killed) = (0, 0, 0, 0);
+    for _ in 0..count {
+        let mut img = progs[rng.below(progs.len() as u64) as usize].clone();
+        let phoff = u64::from_le_bytes(img[32..40].try_into().unwrap()) as usize;
+        let phnum = u16::from_le_bytes(img[56..58].try_into().unwrap()) as usize;
+        for _ in 0..1 + rng.below(3) {
+            let v = if rng.below(3) == 0 { rng.next() >> rng.below(64) } else { VALUES[rng.below(VALUES.len() as u64) as usize] };
+            match rng.below(9) {
+                0 => {
+                    let i = rng.below(64) as usize;
+                    img[i] ^= 1 << rng.below(8);
+                }
+                1 => {
+                    // e_entry, e_phoff, e_phentsize/e_phnum, e_type/e_machine
+                    let (off, w) = [(24, 8), (32, 8), (54, 2), (56, 2), (16, 2), (18, 2)][rng.below(6) as usize];
+                    img[off..off + w].copy_from_slice(&v.to_le_bytes()[..w]);
+                }
+                2..=5 => {
+                    // A program header field: type, flags, offset, vaddr,
+                    // paddr, filesz, memsz, align.
+                    let ph = phoff + 56 * rng.below(phnum.max(1) as u64) as usize;
+                    let (off, w) = [(0, 4), (4, 4), (8, 8), (16, 8), (24, 8), (32, 8), (40, 8), (48, 8)][rng.below(8) as usize];
+                    if ph + off + w <= img.len() {
+                        img[ph + off..ph + off + w].copy_from_slice(&v.to_le_bytes()[..w]);
+                    }
+                }
+                6 => {
+                    let n = rng.below(img.len() as u64) as usize;
+                    img.truncate(n);
+                }
+                7 => {
+                    for _ in 0..rng.below(4096) {
+                        img.push(rng.next() as u8);
+                    }
+                }
+                _ => {
+                    // Flip bytes anywhere: mostly code and data.
+                    for _ in 0..1 + rng.below(16) {
+                        let i = rng.below(img.len() as u64) as usize;
+                        img[i] = rng.next() as u8;
+                    }
+                }
+            }
+            if img.len() < 64 {
+                break;
+            }
+        }
+        let out = Output::capture();
+        let pid = match pt_os::spawn(Image::Elf(&img), &[b"mutant"], SpawnOptions { output: out, ..Default::default() }) {
+            Ok(pid) => pid,
+            Err(_) => {
+                refused += 1;
+                continue;
+            }
+        };
+        let t = Instant::now();
+        while process::find(pid).is_some_and(|q| q.status().is_none()) && t.elapsed() < Duration::from_millis(200) {
+            thread::sleep(Duration::from_millis(2));
+        }
+        let _ = process::kill(pid);
+        let p = process::find(pid).ok_or("mutant vanished")?;
+        let st = wait(pid)?;
+        if p.fault().is_some() {
+            faulted += 1;
+        } else if st == STATUS_KILLED {
+            killed += 1;
+        } else {
+            exited += 1;
+        }
+    }
+    console::set_foreground(0);
+    console::set_raw(false);
+    reap_leftovers(&[], Duration::from_secs(1))?;
+    let now = pt_os::stats();
+    ensure!(now == base, "after ELF fuzzing: baseline {:?}, now {:?}", base, now);
+    Ok(format!(
+        "seed {}: {} mutants: {} refused, {} exited, {} faulted, {} killed after 200 ms; resources back to baseline",
+        seed, count, refused, exited, faulted, killed
+    ))
 }
 
 fn resources_back_to_baseline() -> TestResult {
