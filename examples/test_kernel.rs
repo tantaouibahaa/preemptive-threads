@@ -103,6 +103,7 @@ fn main() {
         ("console_write_keeps_irqs_on", console_write_keeps_irqs_on),
         ("memory_map", memory_map),
         ("cpu_time_monotonic", cpu_time_monotonic),
+        ("serror_unmasked", serror_unmasked),
         ("threads_reaped", threads_reaped),
     ];
     let names: Vec<&'static str> = tests.iter().map(|t| t.0).collect();
@@ -784,6 +785,25 @@ fn cpu_time_monotonic() -> TestResult {
     result?;
     ensure!(target.cpu_time() > Duration::ZERO, "worker used no CPU time");
     Ok(report + "never decreasing")
+}
+
+/// Threads run with SErrors unmasked (so a kernel SError is reported at
+/// EL1, where it happened), from their first instruction and across
+/// switches.
+fn serror_unmasked() -> TestResult {
+    let h = thread::spawn(|| {
+        let first = pt::arch::serrors_enabled();
+        thread::yield_now();
+        let after_yield = pt::arch::serrors_enabled();
+        thread::sleep(Duration::from_millis(2));
+        let after_sleep = pt::arch::serrors_enabled();
+        spin_for(Duration::from_millis(15)); // preempted at least once
+        (first, after_yield, after_sleep, pt::arch::serrors_enabled())
+    });
+    let r = h.join();
+    ensure!(r == (true, true, true, true), "SError unmasked at start/yield/sleep/preemption: {:?}", r);
+    ensure!(pt::arch::serrors_enabled(), "SError masked in the test thread");
+    Ok(String::from("DAIF.A clear in new threads, after yield, sleep and preemption"))
 }
 
 fn threads_reaped() -> TestResult {

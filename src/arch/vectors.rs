@@ -489,6 +489,44 @@ extern "C" fn fatal_exception(frame: &TrapFrame, kind: u64) -> ! {
         far,
         frame.spsr
     );
+    if (esr >> 26) & 0x3f == 0x2f {
+        // SError ISS: IDS (24) = implementation defined syndrome; else
+        // AET (12:10), EA (9), DFSC (5:0).
+        if esr & (1 << 24) != 0 {
+            let _ = writeln!(w, "SError: implementation-defined syndrome {:#x}", esr & 0xff_ffff);
+        } else {
+            let aet = match (esr >> 10) & 7 {
+                0 => "uncontainable",
+                1 => "unrecoverable",
+                2 => "restartable",
+                3 => "recoverable",
+                6 => "corrected",
+                _ => "reserved",
+            };
+            let _ = writeln!(w, "SError: AET={} EA={} DFSC={:#04x}", aet, (esr >> 9) & 1, esr & 0x3f);
+        }
+        let _ = writeln!(
+            w,
+            "SError is asynchronous: ELR is where it was taken, not the access that caused it \
+             (usually a store to a bad or unclocked device address shortly before)"
+        );
+    }
+    // Which thread and address space it hit (TPIDR_EL1 is 0 before the
+    // per-core data is set up).
+    let pcpu: u64;
+    // SAFETY: reading TPIDR_EL1 has no side effects.
+    unsafe { core::arch::asm!("mrs {}, tpidr_el1", out(reg) pcpu, options(nomem, nostack, preserves_flags)) };
+    if pcpu != 0 {
+        // SAFETY: a non-zero TPIDR_EL1 is this core's `&'static PerCpu`.
+        let c = unsafe { &*(pcpu as *const crate::sched::percpu::PerCpu) };
+        let _ = writeln!(
+            w,
+            "thread {} on cpu {}, TTBR0 {:#x}",
+            c.current_tid.load(core::sync::atomic::Ordering::Relaxed),
+            c.id,
+            c.ttbr0.load(core::sync::atomic::Ordering::Relaxed)
+        );
+    }
     for i in (0..31).step_by(2) {
         if i + 1 < 31 {
             let _ = writeln!(w, "x{:<2}={:#018x}  x{:<2}={:#018x}", i, frame.x[i], i + 1, frame.x[i + 1]);

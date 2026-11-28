@@ -335,6 +335,7 @@ pub(crate) extern "C" fn thread_start(prev: usize, tcb: *const Tcb) -> ! {
     // SAFETY: `tcb` is the running thread (kept alive by PerCpu::current);
     // `start` is only taken here, once.
     let f = unsafe { (*(*tcb).start.get()).take() };
+    arch::serror_enable();
     arch::irq_enable();
     if let Some(f) = f {
         f();
@@ -886,6 +887,7 @@ pub(crate) fn irq_exit() {
 
 /// The idle loop each core's boot context ends up in.
 pub(crate) fn idle_loop() -> ! {
+    arch::serror_enable();
     loop {
         arch::irq_disable();
         let cpu = this_cpu();

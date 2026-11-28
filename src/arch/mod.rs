@@ -52,6 +52,26 @@ pub fn irq_enable() {
     unsafe { asm!("msr daifclr, #2", options(nostack, preserves_flags)) };
 }
 
+/// Unmask SError (asynchronous abort) exceptions on this core. Every thread
+/// and idle loop runs with them unmasked, so an SError caused by kernel code
+/// is taken at EL1 right away and reported as such (fatal), instead of
+/// staying pending until the next `eret` to EL0 and being blamed on
+/// whatever process runs then.
+#[inline(always)]
+pub fn serror_enable() {
+    // SAFETY: unmasking SError is always allowed at EL1.
+    unsafe { asm!("msr daifclr, #4", options(nostack, preserves_flags)) };
+}
+
+/// Whether SErrors are unmasked on this core.
+#[inline(always)]
+pub fn serrors_enabled() -> bool {
+    let daif: u64;
+    // SAFETY: reading DAIF has no side effects.
+    unsafe { asm!("mrs {}, daif", out(reg) daif, options(nomem, nostack, preserves_flags)) };
+    daif & (1 << 8) == 0
+}
+
 /// Mask IRQs on this core.
 #[inline(always)]
 pub fn irq_disable() {
