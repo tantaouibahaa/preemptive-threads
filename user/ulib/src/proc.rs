@@ -142,6 +142,9 @@ pub struct ProcInfo {
     pub cpu: u8,
     /// Mask of the cores it has run on.
     pub cpus_ran: u8,
+    /// The system call it is in (255: none); with state `S`, what it is
+    /// blocked in.
+    pub syscall: u8,
     /// CPU time used, in nanoseconds.
     pub cpu_time_ns: u64,
     /// User pages mapped.
@@ -187,6 +190,7 @@ pub fn procinfo() -> Vec<ProcInfo> {
                     state: e[12] as char,
                     cpu: e[13],
                     cpus_ran: e[14],
+                    syscall: e[15],
                     cpu_time_ns: u64_at(e, 16),
                     pages: u32_at(e, 24),
                     fds: u32_at(e, 28),

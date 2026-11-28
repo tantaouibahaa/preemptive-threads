@@ -117,7 +117,8 @@ pub struct SpawnAttr;
 /// ```text
 ///   u32 pid, u32 ppid, u32 pgid,
 ///   u8 state ('R' running, 'Q' ready, 'S' blocked, 'Z' exited),
-///   u8 cpu (running on / last ran on), u8 cpus_ran (mask), u8 reserved,
+///   u8 cpu (running on / last ran on), u8 cpus_ran (mask),
+///   u8 syscall (the call it is in, 255 = none: with state 'S', what it waits in),
 ///   u64 cpu_time_ns, u32 mapped_pages, u32 open_fds, [u8; 16] name (NUL padded)
 /// ```
 pub struct ProcInfo;
@@ -486,7 +487,7 @@ fn sys_procinfo(p: &Process, buf: u64, max: usize) -> Result<i64, Errno> {
         out.push(q.state());
         out.push(q.cpu() as u8);
         out.push(q.cpus_ran());
-        out.push(0);
+        out.push(q.syscall() as u8);
         out.extend_from_slice(&(q.cpu_time().as_nanos() as u64).to_le_bytes());
         out.extend_from_slice(&(q.with_mm(|m| m.mapped_pages()).unwrap_or(0) as u32).to_le_bytes());
         out.extend_from_slice(&(q.open_fds() as u32).to_le_bytes());

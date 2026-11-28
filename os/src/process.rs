@@ -120,7 +120,12 @@ pub struct Process {
     detached: AtomicBool,
     thread: IrqSpinLock<Option<Thread>>,
     fault: IrqSpinLock<Option<Fault>>,
+    /// The system call it is in (`NO_SYSCALL`: none), for `procinfo`.
+    in_syscall: AtomicU32,
 }
+
+/// [`Process::syscall`] when the process is not in a system call.
+pub const NO_SYSCALL: u32 = 0xff;
 
 impl Process {
     /// Process id.
@@ -194,6 +199,12 @@ impl Process {
             Some(ThreadState::Dead) => b'Z',
             _ => b'Q',
         }
+    }
+
+    /// The system call the process is in right now ([`NO_SYSCALL`]: user
+    /// code, or not started). With state `S`, what it is blocked in.
+    pub fn syscall(&self) -> u32 {
+        self.in_syscall.load(Ordering::Relaxed)
     }
 
     /// Run `f` on its memory map (`None` once it has exited).
@@ -358,6 +369,7 @@ pub fn spawn(image: Image<'_>, argv: &[&[u8]], opts: SpawnOptions) -> Result<Pid
             kill_status: AtomicI32::new(0),
             group_killed: AtomicBool::new(false),
             detached: AtomicBool::new(false),
+            in_syscall: AtomicU32::new(NO_SYSCALL),
             thread: IrqSpinLock::new(None),
             fault: IrqSpinLock::new(None),
         });
@@ -431,10 +443,15 @@ fn process_main(p: Arc<Process>, mut frame: TrapFrame) {
             UserExit::Exception { esr, far } => (esr, far),
         };
         match classify(esr, far, frame.elr) {
-            UserTrap::Syscall(0) => match syscall::dispatch(&p, &frame) {
-                Action::Return(v) => frame.x[0] = v as u64,
-                Action::Exit(code) => break code,
-            },
+            UserTrap::Syscall(0) => {
+                p.in_syscall.store(frame.x[8].min(NO_SYSCALL as u64 - 1) as u32, Ordering::Relaxed);
+                let action = syscall::dispatch(&p, &frame);
+                p.in_syscall.store(NO_SYSCALL, Ordering::Relaxed);
+                match action {
+                    Action::Return(v) => frame.x[0] = v as u64,
+                    Action::Exit(code) => break code,
+                }
+            }
             UserTrap::Syscall(_) => frame.x[0] = -(Errno::ENOSYS.0 as i64) as u64,
             UserTrap::WaitForInterrupt => {
                 frame.elr += 4;
