@@ -143,6 +143,8 @@ pub struct Tcb {
     run_ticks: AtomicU64,
     /// Counter value when the thread was last switched in.
     switched_in: AtomicU64,
+    /// Largest value [`run_ticks`] has returned (keeps it monotonic).
+    run_ticks_seen: AtomicU64,
 }
 
 /// Where a thread in an interruptible wait is queued.
@@ -275,6 +277,7 @@ pub(crate) fn create_thread(p: NewThread, f: StartFn) -> Result<Arc<Tcb>, crate:
         blocked_on: crate::sync::spin::IrqSpinLock::new(BlockedOn::Nothing),
         run_ticks: AtomicU64::new(0),
         switched_in: AtomicU64::new(0),
+        run_ticks_seen: AtomicU64::new(0),
     });
     // SAFETY: the stack is fresh and exclusively ours; the TCB is not yet
     // visible to any other core.
@@ -317,6 +320,7 @@ pub(crate) fn init_idle_thread(cpu: &PerCpu) {
         blocked_on: crate::sync::spin::IrqSpinLock::new(BlockedOn::Nothing),
         run_ticks: AtomicU64::new(0),
         switched_in: AtomicU64::new(0),
+        run_ticks_seen: AtomicU64::new(0),
     });
     // SAFETY: called once per core during boot, IRQs masked.
     unsafe {
@@ -758,13 +762,19 @@ pub(crate) fn set_blocked_on(t: &Tcb, b: BlockedOn) {
 }
 
 /// Counter ticks `t` has spent running, including the current stint.
+///
+/// The three fields are read without a lock while the thread may be
+/// switching, so a single reading can be a little behind (a stint already
+/// over but not yet added). Readers never see it go backwards: the result
+/// is the largest value returned so far.
 pub(crate) fn run_ticks(t: &Tcb) -> u64 {
-    let base = t.run_ticks.load(Ordering::Relaxed);
-    if t.state.load(Ordering::Acquire) == RUNNING && t.on_cpu.load(Ordering::Acquire) {
-        base + arch::timer::counter().saturating_sub(t.switched_in.load(Ordering::Relaxed))
+    let base = t.run_ticks.load(Ordering::Acquire);
+    let v = if t.state.load(Ordering::Acquire) == RUNNING && t.on_cpu.load(Ordering::Acquire) {
+        base + arch::timer::counter().saturating_sub(t.switched_in.load(Ordering::Acquire))
     } else {
         base
-    }
+    };
+    t.run_ticks_seen.fetch_max(v, Ordering::Relaxed).max(v)
 }
 
 /// The core `t` runs on, last ran on, or is queued on.

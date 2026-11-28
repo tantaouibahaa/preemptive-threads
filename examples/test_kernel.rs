@@ -90,6 +90,7 @@ fn main() {
         ("fpu_state_preserved", fpu_state_preserved),
         ("console_write_keeps_irqs_on", console_write_keeps_irqs_on),
         ("memory_map", memory_map),
+        ("cpu_time_monotonic", cpu_time_monotonic),
         ("threads_reaped", threads_reaped),
     ];
     let names: Vec<&'static str> = tests.iter().map(|t| t.0).collect();
@@ -719,6 +720,58 @@ fn memory_map() -> TestResult {
     }
     #[cfg(feature = "qemu-virt")]
     Ok(format!("ram ends at {:#x}", end))
+}
+
+/// `Thread::cpu_time` of a thread that keeps switching in and out (and
+/// between cores) never goes backwards, seen from two other cores.
+fn cpu_time_monotonic() -> TestResult {
+    static STOP: AtomicBool = AtomicBool::new(false);
+    STOP.store(false, Ordering::Release);
+    let worker = Builder::new().spawn(|| {
+        let mut i = 0u64;
+        while !STOP.load(Ordering::Acquire) {
+            spin_work(200);
+            i += 1;
+            if i % 3 == 0 {
+                thread::yield_now();
+            } else if i % 7 == 0 {
+                thread::sleep(Duration::from_micros(100));
+            }
+        }
+    }).unwrap();
+    let target = worker.thread().clone();
+    let watchers: Vec<_> = [1usize, 2]
+        .into_iter()
+        .map(|c| {
+            let t = target.clone();
+            Builder::new().cpu(c).spawn(move || {
+                let start = Instant::now();
+                let (mut last, mut samples) = (Duration::ZERO, 0u64);
+                while start.elapsed() < Duration::from_millis(200) {
+                    let now = t.cpu_time();
+                    if now < last {
+                        return Err(format!("cpu_time went back from {:?} to {:?}", last, now));
+                    }
+                    last = now;
+                    samples += 1;
+                }
+                Ok((samples, last))
+            }).unwrap()
+        })
+        .collect();
+    let mut report = String::new();
+    let mut result = Ok(());
+    for w in watchers {
+        match w.join() {
+            Ok((n, last)) => report += &format!("{} samples up to {} us; ", n, last.as_micros()),
+            Err(e) => result = Err(e),
+        }
+    }
+    STOP.store(true, Ordering::Release);
+    worker.join();
+    result?;
+    ensure!(target.cpu_time() > Duration::ZERO, "worker used no CPU time");
+    Ok(report + "never decreasing")
 }
 
 fn threads_reaped() -> TestResult {
