@@ -389,11 +389,23 @@ fn select_cpu(t: &Tcb) -> usize {
         .unwrap_or(0)
 }
 
+/// Whether a thread of priority `prio` queued on `c` should run there
+/// before what `c` is running now. Call it with `c.rq` locked: `pick_next`
+/// publishes `current_prio` and `is_idle` under that lock, so the answer
+/// cannot be based on a pick that has already been superseded.
+fn should_preempt(c: &PerCpu, prio: u8) -> bool {
+    c.is_idle.load(Ordering::Relaxed) || band(prio) > band(c.current_prio.load(Ordering::Relaxed))
+}
+
 /// Ask `cpu` to reschedule if a thread of priority `prio` should run
 /// there before what it is running now.
 fn maybe_preempt(cpu: usize, prio: u8) {
     let c = &PERCPU[cpu];
-    if c.is_idle.load(Ordering::Relaxed) || band(prio) > band(c.current_prio.load(Ordering::Relaxed)) {
+    let preempt = {
+        let _rq = c.rq.lock();
+        should_preempt(c, prio)
+    };
+    if preempt {
         kick(cpu);
     }
 }
@@ -413,19 +425,25 @@ pub(crate) fn kick(cpu: usize) {
 /// Queue a `Ready` thread on a suitable core.
 fn make_ready(t: Arc<Tcb>) {
     let cpu = select_cpu(&t);
-    let prio = t.priority();
-    {
-        let mut rq = PERCPU[cpu].rq.lock();
-        t.rq_cpu.store(cpu, Ordering::Relaxed);
+    let c = &PERCPU[cpu];
+    let preempt = {
+        let mut rq = c.rq.lock();
+        t.rq_cpu.store(cpu, Ordering::SeqCst);
+        let prio = t.priority();
         rq.push(t);
-        PERCPU[cpu].nr_queued.fetch_add(1, Ordering::Relaxed);
+        c.nr_queued.fetch_add(1, Ordering::Relaxed);
+        // Decided under the lock: either the core's last pick came first
+        // (and published what it runs), or it comes later and sees `t`.
+        should_preempt(c, prio)
+    };
+    if preempt {
+        kick(cpu);
     }
-    maybe_preempt(cpu, prio);
 }
 
 /// Wake a blocked thread. Returns `false` if it was not blocked.
 pub(crate) fn wake(t: Arc<Tcb>) -> bool {
-    if t.state.compare_exchange(BLOCKED, READY, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+    if t.state.compare_exchange(BLOCKED, READY, Ordering::SeqCst, Ordering::Acquire).is_ok() {
         make_ready(t);
         true
     } else {
@@ -483,17 +501,38 @@ pub(crate) fn set_base_priority(t: &Arc<Tcb>, prio: u8) {
 // Switching
 // ---------------------------------------------------------------------------
 
+/// Publish what `cpu` is about to run, for [`should_preempt`]. Called with
+/// `cpu.rq` locked.
+fn publish_current(cpu: &PerCpu, t: &Tcb) {
+    cpu.current_prio.store(t.priority(), Ordering::Relaxed);
+    cpu.current_tid.store(t.id.0, Ordering::Relaxed);
+    cpu.is_idle.store(t.is_idle, Ordering::Relaxed);
+}
+
+/// Pick the next thread for `cpu` (`None`: run the idle thread). What the
+/// core will run is published under its run-queue lock, together with the
+/// pick, so a thread queued here concurrently either is picked or sees an
+/// up-to-date `current_prio` and kicks the core.
 fn pick_next(cpu: &PerCpu, prev: &Arc<Tcb>) -> Option<Arc<Tcb>> {
     // A thread that is still on another core cannot be resumed yet.
-    let runnable = |t: &Arc<Tcb>| !t.on_cpu.load(Ordering::Acquire) || Arc::ptr_eq(t, prev);
+    let runnable = |t: &Arc<Tcb>| !t.on_cpu.load(Ordering::SeqCst) || Arc::ptr_eq(t, prev);
     {
         let mut rq = cpu.rq.lock_irqs_off();
         if let Some(t) = rq.pop_where(runnable) {
             cpu.nr_queued.fetch_sub(1, Ordering::Relaxed);
+            publish_current(cpu, &t);
             return Some(t);
         }
+        // Look idle while stealing: whoever queues a thread here meanwhile
+        // kicks us, and we pick it up on the next pass.
+        // SAFETY: own core, IRQs masked.
+        let idle = unsafe { (*cpu.idle.get()).as_ref().expect("no idle thread") };
+        publish_current(cpu, idle);
     }
-    try_steal_work(cpu)
+    let t = try_steal_work(cpu)?;
+    let _rq = cpu.rq.lock_irqs_off();
+    publish_current(cpu, &t);
+    Some(t)
 }
 
 /// Take a ready thread from another core's queue.
@@ -504,7 +543,7 @@ fn try_steal_work(cpu: &PerCpu) -> Option<Arc<Tcb>> {
             continue;
         }
         let mut rq = victim.rq.lock_irqs_off();
-        if let Some(t) = rq.pop_where(|t| t.allowed_on(cpu.id) && !t.on_cpu.load(Ordering::Acquire)) {
+        if let Some(t) = rq.pop_where(|t| t.allowed_on(cpu.id) && !t.on_cpu.load(Ordering::SeqCst)) {
             victim.nr_queued.fetch_sub(1, Ordering::Relaxed);
             cpu.steals.fetch_add(1, Ordering::Relaxed);
             return Some(t);
@@ -541,7 +580,7 @@ fn schedule_impl(preempting: bool) {
         if prev_state == RUNNING {
             prev.set_state(READY);
             let mut rq = cpu.rq.lock_irqs_off();
-            prev.rq_cpu.store(cpu.id, Ordering::Relaxed);
+            prev.rq_cpu.store(cpu.id, Ordering::SeqCst);
             rq.push(prev.clone());
             cpu.nr_queued.fetch_add(1, Ordering::Relaxed);
         }
@@ -568,9 +607,6 @@ fn schedule_impl(preempting: bool) {
     next.last_cpu.store(cpu.id, Ordering::Relaxed);
     next.cpus_ran.fetch_or(1 << cpu.id, Ordering::Relaxed);
     next.slice_left.store(TIME_SLICE.load(Ordering::Relaxed), Ordering::Relaxed);
-    cpu.current_prio.store(next.priority(), Ordering::Relaxed);
-    cpu.current_tid.store(next.id.0, Ordering::Relaxed);
-    cpu.is_idle.store(next.is_idle, Ordering::Relaxed);
     cpu.switches.fetch_add(1, Ordering::Relaxed);
     if preempting && prev_state == RUNNING && !prev.is_idle {
         cpu.preemptions.fetch_add(1, Ordering::Relaxed);
@@ -596,16 +632,19 @@ fn schedule_impl(preempting: bool) {
 fn finish_switch(prev: usize) {
     // SAFETY: produced by Arc::into_raw in schedule().
     let prev = unsafe { Arc::from_raw(prev as *const Tcb) };
-    let state = prev.state.load(Ordering::Acquire);
-    prev.on_cpu.store(false, Ordering::Release);
-    match state {
+    // Clear `on_cpu` before looking at the state. A waker that queues
+    // `prev` elsewhere does it the other way round (state, then queue,
+    // then the target's pick reads `on_cpu`), all SeqCst: either that pick
+    // sees `on_cpu` clear, or we see `Ready` here and kick the target.
+    prev.on_cpu.store(false, Ordering::SeqCst);
+    match prev.state.load(Ordering::SeqCst) {
         DEAD => reap(prev),
         READY => {
-            // It may be queued on an idle core that skipped it while it was
-            // still on this one.
-            let cpu = prev.rq_cpu.load(Ordering::Relaxed);
-            if cpu != this_cpu().id && PERCPU[cpu].is_idle.load(Ordering::Relaxed) {
-                kick(cpu);
+            // It may be queued on a core that skipped it while it was still
+            // on this one, and that is now running something it outranks.
+            let cpu = prev.rq_cpu.load(Ordering::SeqCst);
+            if cpu != this_cpu().id {
+                maybe_preempt(cpu, prev.priority());
             }
         }
         _ => {}

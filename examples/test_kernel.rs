@@ -83,6 +83,7 @@ fn main() {
         ("priority_inheritance", priority_inheritance),
         ("priority_bands", priority_bands),
         ("fifo_policy", fifo_policy),
+        ("fifo_wake_beats_low_hogs", fifo_wake_beats_low_hogs),
         ("semaphore_limits_concurrency", semaphore_limits_concurrency),
         ("condvar_producer_consumer", condvar_producer_consumer),
         ("fpu_state_preserved", fpu_state_preserved),
@@ -450,6 +451,80 @@ fn fifo_policy() -> TestResult {
     let order = ORDER.lock().clone();
     ensure!(order == [0, 1, 10, 11, 20, 21], "FIFO order {:?}", order);
     Ok(format!("order {:?}", order))
+}
+
+/// Under FIFO, with a LOW-priority CPU hog on every core, a NORMAL thread
+/// that blocks and is woken again and again must get a core within a bound
+/// every time. A waker that decides "no preemption needed" from a stale
+/// view of the target core (its current priority published after the run
+/// queue unlock, or a thread still on its old core when it was queued)
+/// would leave it queued behind a hog that never yields.
+fn fifo_wake_beats_low_hogs() -> TestResult {
+    static STOP: AtomicBool = AtomicBool::new(false);
+    const ROUNDS: u32 = 20_000;
+    const RUN_FOR: Duration = Duration::from_millis(300);
+    const BOUND: Duration = Duration::from_millis(200);
+    pt::sched::set_policy(SchedPolicy::Fifo);
+    let hogs: Vec<_> = (0..EXPECTED_CPUS)
+        .map(|c| {
+            Builder::new().cpu(c).priority(priority::LOW).spawn(|| {
+                while !STOP.load(Ordering::Acquire) {
+                    spin_work(50);
+                }
+            }).unwrap()
+        })
+        .collect();
+    let (to_w, w_rx) = channel::<u32>(1);
+    let (to_main, main_rx) = channel::<u32>(1);
+    let w = Builder::new().priority(priority::NORMAL).spawn(move || {
+        while let Ok(i) = w_rx.recv() {
+            if to_main.send(i).is_err() {
+                break;
+            }
+        }
+    }).unwrap();
+    let t0 = Instant::now();
+    let mut worst = Duration::ZERO;
+    let mut result = Ok(());
+    let mut rounds = 0;
+    for i in 0..ROUNDS {
+        if t0.elapsed() > RUN_FOR {
+            break;
+        }
+        rounds += 1;
+        let t = Instant::now();
+        to_w.send(i).unwrap();
+        // Ping-pong: W wakes us and blocks again right away, so our next
+        // send races with its core switching to the hog.
+        loop {
+            match main_rx.try_recv() {
+                Ok(v) if v == i => break,
+                Ok(v) => {
+                    result = Err(format!("round {}: got {}", i, v));
+                    break;
+                }
+                Err(_) if t.elapsed() > BOUND => {
+                    result = Err(format!("round {}: woken NORMAL thread got no core for {:?}", i, BOUND));
+                    break;
+                }
+                Err(_) => thread::yield_now(),
+            }
+        }
+        if result.is_err() {
+            break;
+        }
+        worst = worst.max(t.elapsed());
+    }
+    drop(to_w);
+    STOP.store(true, Ordering::Release);
+    for h in hogs {
+        h.join();
+    }
+    w.join();
+    pt::sched::set_policy(SchedPolicy::RoundRobin);
+    result?;
+    ensure!(rounds >= 100, "only {} wake-ups in {:?}", rounds, RUN_FOR);
+    Ok(format!("{} wake-ups in {} ms, worst {} us", rounds, t0.elapsed().as_millis(), worst.as_micros()))
 }
 
 fn semaphore_limits_concurrency() -> TestResult {
