@@ -108,6 +108,7 @@ fn main() {
         ("sleep_deadline_saturates", sleep_deadline_saturates),
         ("threads_reaped", threads_reaped),
     ];
+    let tests = selected(tests);
     let names: Vec<&'static str> = tests.iter().map(|t| t.0).collect();
     Builder::new().name("watchdog").priority(255).cpu(0).spawn(move || watchdog(names)).unwrap();
     let mut failed = 0;
@@ -157,6 +158,21 @@ fn main() {
         println!("{} OF {} TESTS FAILED", failed, tests.len());
         pt::arch::semihosting::exit(1);
     }
+}
+
+/// The tests to run: all of them, or those named in `PT_TESTS` at build
+/// time (comma separated), each repeated `PT_TEST_REPEAT` times, e.g.
+/// `PT_TESTS=fifo_wake_beats_low_hogs PT_TEST_REPEAT=200 make test-virt`.
+fn selected(all: &[Test]) -> Vec<Test> {
+    let repeat = option_env!("PT_TEST_REPEAT").and_then(|r| r.parse::<usize>().ok()).unwrap_or(1).max(1);
+    let only = option_env!("PT_TESTS").filter(|s| !s.is_empty());
+    let mut v = Vec::new();
+    for t in all.iter().filter(|t| only.is_none_or(|o| o.split(',').any(|n| n == t.0))) {
+        for _ in 0..repeat {
+            v.push(*t);
+        }
+    }
+    v
 }
 
 /// Busy work the optimiser cannot remove.
@@ -532,6 +548,7 @@ fn fifo_wake_beats_low_hogs() -> TestResult {
     const ROUNDS: u32 = 20_000;
     const RUN_FOR: Duration = Duration::from_millis(300);
     const BOUND: Duration = Duration::from_millis(200);
+    STOP.store(false, Ordering::Release); // PT_TEST_REPEAT runs it again
     pt::sched::set_policy(SchedPolicy::Fifo);
     let hogs: Vec<_> = (0..EXPECTED_CPUS)
         .map(|c| {
@@ -820,7 +837,7 @@ fn early_timer_irq_ignored() -> TestResult {
             let now = pt::arch::timer::counter();
             pt::arch::timer::set_deadline(now);
             // Wait until the interrupt was taken (the handler re-arms it).
-            while cntp_cval() <= now {
+            while pt::arch::timer::deadline() <= now {
                 spin_work(10);
             }
         }
@@ -836,13 +853,6 @@ fn early_timer_irq_ignored() -> TestResult {
     ensure!(ticks <= ms + 2, "200 early timer IRQs in {} ms counted as {} ticks", ms, ticks);
     ensure!(later >= 5, "only {} ticks in the 10 ms after the early IRQs", later);
     Ok(format!("200 early IRQs in {} ms: {} ticks; then {} ticks in 10 ms", ms, ticks, later))
-}
-
-fn cntp_cval() -> u64 {
-    let v: u64;
-    // SAFETY: reading the timer comparator has no side effects.
-    unsafe { core::arch::asm!("mrs {}, cntp_cval_el0", out(reg) v, options(nomem, nostack, preserves_flags)) };
-    v
 }
 
 /// A sleep whose deadline is past the end of the counter means "forever"

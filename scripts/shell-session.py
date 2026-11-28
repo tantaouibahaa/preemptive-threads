@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Drive a pt-os shell under QEMU through its serial console.
 
-usage: scripts/shell-session.py <virt|virt-el2|raspi3b> <kernel> [timeout_s] [log]
+usage: scripts/shell-session.py <virt|virt-el2|raspi3b|virt-gicv3|hvf> <kernel> [timeout_s] [log]
                                 [--demo] [--record=FILE.cast]
 
 QEMU's serial port is connected to this script's pipes (-serial stdio), so
@@ -37,7 +37,11 @@ class Session:
             "virt": ["-M", "virt,gic-version=2", "-cpu", "cortex-a53", "-smp", "4", "-m", "512M"],
             "virt-el2": ["-M", "virt,gic-version=2,virtualization=on", "-cpu", "cortex-a53", "-smp", "4", "-m", "512M"],
             "raspi3b": ["-M", "raspi3b", "-cpu", "cortex-a53"],
+            "virt-gicv3": ["-M", "virt,gic-version=3", "-cpu", "cortex-a53", "-smp", "4", "-m", "512M"],
+            "hvf": ["-M", "virt,gic-version=3", "-accel", "hvf", "-cpu", "host", "-smp", "4", "-m", "512M"],
         }[machine]
+        # Extra QEMU options, e.g. QEMU_EXTRA="-icount shift=3".
+        args += os.environ.get("QEMU_EXTRA", "").split()
         self.deadline = deadline
         self.buf = ""
         self.lock = threading.Lock()

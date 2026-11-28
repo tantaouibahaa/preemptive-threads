@@ -24,6 +24,8 @@
 #   make run-virt        run the demo on QEMU virt
 #   make clippy          lint both board configurations
 #   make test FEATURES=slow-uart  run the tests with a UART as slow as a real one at 115200 baud
+#   make test-hvf        every suite on the Mac's own cores (-accel hvf: GICv3, virtual timer, EL1);
+#                        HVF_MACHINE=virt-gicv3 runs the same images under TCG
 #   make demo-gif        record a shell session on QEMU virt and render docs/demo.gif (needs Pillow)
 
 CARGO        ?= cargo
@@ -48,6 +50,7 @@ FEATURES     ?=
 comma        := ,
 XF           := $(if $(FEATURES),$(comma)$(FEATURES))
 
+.PHONY: test-hvf test-threads-hvf test-os-hvf test-shell-hvf build/test-hvf.elf build/os-test-hvf.elf build/pt-os-hvf.elf
 .PHONY: all build user test test-threads test-os test-virt test-virt-el2 test-raspi3b \
         test-os-virt test-os-virt-el2 test-os-raspi3b test-shell test-shell-virt test-shell-virt-el2 \
         test-shell-raspi3b run-raspi3b run-virt run-os-virt run-os-raspi3b \
@@ -176,6 +179,43 @@ test-shell-raspi3b: build/pt-os-kernel8.img
 test-shell: test-shell-virt test-shell-virt-el2 test-shell-raspi3b
 
 test: test-threads test-os test-shell
+
+# --- Apple silicon (Hypervisor.framework) ----------------------------------
+
+# QEMU's hvf accelerator only offers a GICv3 and the virtual timer, and no
+# semihosting; the `hvf` feature selects all three (see scripts/qemu-run.sh).
+HVF_DIR      := target/hvf
+HVF_OUT      := $(HVF_DIR)/$(TARGET)/release/examples
+HVF_MACHINE  ?= hvf
+
+build/test-hvf.elf:
+	@mkdir -p build
+	$(CARGO) build -j$(JOBS) --release --target-dir $(HVF_DIR) --example test_kernel --features qemu-virt,semihosting,hvf$(XF)
+	cp $(HVF_OUT)/test_kernel $@
+
+build/os-test-hvf.elf: user
+	@mkdir -p build
+	$(CARGO) build -j$(JOBS) --release --target-dir $(HVF_DIR) -p pt-os --example os_test --features qemu-virt,semihosting,hvf$(XF)
+	cp $(HVF_OUT)/os_test $@
+
+build/pt-os-hvf.elf: user
+	@mkdir -p build
+	$(CARGO) build -j$(JOBS) --release --target-dir $(HVF_DIR) -p pt-os --bin pt-os --features qemu-virt,hvf$(XF)
+	cp $(HVF_DIR)/$(TARGET)/release/pt-os $@
+
+test-threads-hvf: build/test-hvf.elf
+	scripts/qemu-run.sh $(HVF_MACHINE) $< $(TIMEOUT) build/test-$(HVF_MACHINE).log
+	grep -Eq "$(PASS_MARKER)" build/test-$(HVF_MACHINE).log
+
+test-os-hvf: build/os-test-hvf.elf
+	scripts/qemu-run.sh $(HVF_MACHINE) $< $(TIMEOUT) build/os-test-$(HVF_MACHINE).log
+	grep -Eq "$(OS_PASS)" build/os-test-$(HVF_MACHINE).log
+
+test-shell-hvf: build/pt-os-hvf.elf
+	scripts/shell-session.py $(HVF_MACHINE) $< $(TIMEOUT) build/shell-$(HVF_MACHINE).log
+	grep -q "$(SHELL_PASS)" build/shell-$(HVF_MACHINE).log
+
+test-hvf: test-threads-hvf test-os-hvf test-shell-hvf
 
 # --- demo kernel ----------------------------------------------------------
 
