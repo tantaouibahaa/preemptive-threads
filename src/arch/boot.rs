@@ -3,9 +3,9 @@
 //! Every core goes through the same steps before running Rust code:
 //!
 //! 1. Drop from EL3 or EL2 to EL1h, writing every EL2 control register it
-//!    relies on in full (SCTLR_EL2, HCR_EL2, CNTHCTL_EL2, CNTVOFF_EL2,
-//!    MDCR_EL2, CPTR_EL2, HSTR_EL2, VPIDR/VMPIDR_EL2, SCTLR_EL1): their
-//!    reset values are UNKNOWN on hardware.
+//!    relies on in full (SCTLR_EL2, HCR_EL2, VTTBR_EL2, CNTHCTL_EL2,
+//!    CNTVOFF_EL2, MDCR_EL2, CPTR_EL2, HSTR_EL2, VPIDR/VMPIDR_EL2,
+//!    SCTLR_EL1): their reset values are UNKNOWN on hardware.
 //! 2. Pick its boot stack: `__boot_stacks_top - cpu * BOOT_STACK_SIZE`.
 //! 3. Enable FP/SIMD, the MMU (identity map, caches on) and install VBAR_EL1.
 //!
@@ -121,6 +121,10 @@ __pt_el_to_el1:
     isb
     mov     x9, #(1 << 31)          // HCR_EL2.RW: EL1 is AArch64, no traps
     msr     hcr_el2, x9
+    // VMID 0 on every core. Stage 2 is off (HCR_EL2.VM = 0), but EL1&0 TLB
+    // entries are still tagged with the VMID: with a different UNKNOWN
+    // value per core, `tlbi ...is` from one core would miss the others.
+    msr     vttbr_el2, xzr
     mov     x9, #3                  // CNTHCTL_EL2: EL1PCTEN | EL1PCEN (EL1 owns the
     msr     cnthctl_el2, x9         // physical timer), event stream off
     msr     cntvoff_el2, xzr
