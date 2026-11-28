@@ -86,6 +86,7 @@ fn main() {
         ("console_line_discipline", console_line_discipline),
         ("console_two_readers", console_two_readers),
         ("ctrl_c_kills_foreground", ctrl_c_kills_foreground),
+        ("ctrl_c_races_spawn", ctrl_c_races_spawn),
         ("job_control", job_control),
         ("shell_session", shell_session),
         ("resources_back_to_baseline", resources_back_to_baseline),
@@ -636,6 +637,37 @@ fn console_two_readers() -> TestResult {
         ensure!(got.matches(l.as_str()).count() == 1, "{:?} read {} times: {:?}", l, got.matches(l.as_str()).count(), got);
     }
     Ok(String::from("20 lines, each read once; neither reader saw a false EOF"))
+}
+
+/// Ctrl-C (a group kill) while the group is spawning: nothing of the group
+/// survives.
+fn ctrl_c_races_spawn() -> TestResult {
+    let mut total = 0;
+    for round in 0..10u64 {
+        let g = spawn_with("jobctl", &["spawnloop"], SpawnOptions { pgid: Some(0), ..Default::default() })?;
+        thread::sleep(Duration::from_millis(2 + round));
+        process::kill_group(g, STATUS_INTERRUPTED);
+        let s = wait(g)?;
+        ensure!(s == STATUS_INTERRUPTED, "spawner status {}", s);
+        let t = Instant::now();
+        loop {
+            let alive: Vec<Pid> =
+                process::list().iter().filter(|p| p.pgid() == g && p.status().is_none()).map(|p| p.pid()).collect();
+            if alive.is_empty() {
+                break;
+            }
+            ensure!(t.elapsed() < Duration::from_secs(1), "round {}: group {} members {:?} survived Ctrl-C", round, g, alive);
+            thread::sleep(Duration::from_millis(2));
+        }
+        total += 1;
+    }
+    // The orphans are reaped by the kernel once they are gone.
+    let t = Instant::now();
+    while process::list().iter().any(|p| p.name() == "sleep") {
+        ensure!(t.elapsed() < Duration::from_secs(2), "orphaned children not reaped");
+        thread::sleep(Duration::from_millis(5));
+    }
+    Ok(format!("{} rounds: the whole group died every time", total))
 }
 
 /// The console's session leader decides the foreground; jobs cannot take

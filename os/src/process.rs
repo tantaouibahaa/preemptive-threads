@@ -299,28 +299,44 @@ pub fn spawn(image: Image<'_>, argv: &[&[u8]], opts: SpawnOptions) -> Result<Pid
         let _ = t.set(2, out);
         t
     });
-    let pgid = match opts.pgid {
-        Some(0) => pid,
-        Some(g) => g,
-        None if opts.parent == 0 => pid,
-        None => find(opts.parent).map_or(pid, |p| p.pgid()),
+    let p = {
+        let mut t = TABLE.lock();
+        let parent = if opts.parent == 0 { None } else { Some(t.get(&opts.parent).cloned().ok_or(Errno::ESRCH)?) };
+        let pgid = match (opts.pgid, &parent) {
+            (Some(0), _) | (None, None) => pid,
+            (Some(g), _) => g,
+            (None, Some(q)) => q.pgid(),
+        };
+        let p = Arc::new(Process {
+            pid,
+            parent: AtomicU32::new(opts.parent),
+            pgid: AtomicU32::new(pgid),
+            sid: parent.as_ref().map_or(pid, |q| q.sid),
+            name,
+            mm: Mutex::new(Some(mm)),
+            files: Mutex::new(files),
+            cwd: Mutex::new(cwd),
+            status: IrqSpinLock::new(None),
+            kill_status: AtomicI32::new(0),
+            detached: AtomicBool::new(false),
+            thread: IrqSpinLock::new(None),
+            fault: IrqSpinLock::new(None),
+        });
+        t.insert(pid, p.clone());
+        // A parent killed (or a group being killed, e.g. by Ctrl-C) while
+        // we were setting up must not leave this child behind: `kill_group`
+        // looks for new members once more after killing the ones it found,
+        // so either it sees this child or we see the kill here.
+        let doomed = parent.as_ref().is_some_and(|q| q.killed())
+            || t.values().any(|q| q.pid != pid && q.pgid() == pgid && q.killed() && q.status().is_none());
+        if doomed {
+            t.remove(&pid);
+            drop(t);
+            drop(p.files.lock().clear());
+            return Err(Errno::EINTR);
+        }
+        p
     };
-    let p = Arc::new(Process {
-        pid,
-        parent: AtomicU32::new(opts.parent),
-        pgid: AtomicU32::new(pgid),
-        sid: find(opts.parent).map_or(pid, |q| q.sid),
-        name,
-        mm: Mutex::new(Some(mm)),
-        files: Mutex::new(files),
-        cwd: Mutex::new(cwd),
-        status: IrqSpinLock::new(None),
-        kill_status: AtomicI32::new(0),
-        detached: AtomicBool::new(false),
-        thread: IrqSpinLock::new(None),
-        fault: IrqSpinLock::new(None),
-    });
-    TABLE.lock().insert(pid, p.clone());
     if opts.console_session {
         crate::console::set_session(pid);
     }
@@ -498,12 +514,22 @@ pub fn kill_with(pid: Pid, status: i32) -> Result<(), Errno> {
 
 /// Kill every live process in group `pgid`. Returns how many.
 pub fn kill_group(pgid: Pid, status: i32) -> usize {
-    let victims: Vec<Pid> =
-        list().iter().filter(|p| p.pgid() == pgid && p.status().is_none()).map(|p| p.pid()).collect();
-    for &pid in &victims {
-        let _ = kill_with(pid, status);
+    let mut killed = 0;
+    // Twice: a process spawned into the group while the first round was
+    // under way is found by the second (or refused by `spawn`, which sees
+    // the first round's kills).
+    for round in 0..2 {
+        let victims: Vec<Pid> = list()
+            .iter()
+            .filter(|p| p.pgid() == pgid && p.status().is_none() && (round == 0 || !p.killed()))
+            .map(|p| p.pid())
+            .collect();
+        for &pid in &victims {
+            let _ = kill_with(pid, status);
+        }
+        killed += victims.len();
     }
-    victims.len()
+    killed
 }
 
 /// A one-line description of an exit status: `exited 3`, `killed`,
