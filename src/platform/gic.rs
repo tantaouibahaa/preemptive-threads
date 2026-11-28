@@ -26,7 +26,11 @@ const GICC_IAR: usize = 0x00c;
 const GICC_EOIR: usize = 0x010;
 
 /// INTID of the EL1 non-secure physical timer.
+#[cfg(not(feature = "timer-virt"))]
 pub const TIMER_INTID: u32 = 30;
+/// INTID of the EL1 virtual timer (feature `timer-virt`).
+#[cfg(feature = "timer-virt")]
+pub const TIMER_INTID: u32 = 27;
 /// INTID of the PL011 UART0 on QEMU `virt` (SPI 1).
 pub const UART_INTID: u32 = 33;
 /// SGI used for reschedule IPIs.

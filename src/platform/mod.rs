@@ -5,7 +5,7 @@
 //! | feature     | board                                   | IRQ controller            | SMP bring-up     |
 //! |-------------|-----------------------------------------|---------------------------|------------------|
 //! | (default)   | Raspberry Pi Zero 2 W / Pi 3 / QEMU `raspi3b` | BCM2836 ARM-local controller | spin table     |
-//! | `qemu-virt` | QEMU `virt`                             | GICv2                     | PSCI `CPU_ON`    |
+//! | `qemu-virt` | QEMU `virt`                             | GICv2 (GICv3 with `gicv3`) | PSCI `CPU_ON`   |
 //!
 //! Both boards use a PL011 UART for the console.
 
@@ -20,8 +20,14 @@ mod rpi;
 #[cfg(not(feature = "qemu-virt"))]
 pub use rpi::*;
 
-#[cfg(feature = "qemu-virt")]
+#[cfg(all(feature = "qemu-virt", not(feature = "gicv3")))]
 pub mod gic;
+#[cfg(all(feature = "qemu-virt", feature = "gicv3"))]
+pub mod gicv3;
+#[cfg(all(feature = "qemu-virt", feature = "gicv3"))]
+pub use gicv3 as gic;
+#[cfg(all(any(feature = "gicv3", feature = "timer-virt"), not(feature = "qemu-virt")))]
+compile_error!("the gicv3 and timer-virt features are for QEMU virt (feature qemu-virt)");
 #[cfg(feature = "qemu-virt")]
 pub mod psci;
 #[cfg(feature = "qemu-virt")]

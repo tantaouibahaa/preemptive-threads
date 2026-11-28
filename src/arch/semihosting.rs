@@ -5,10 +5,20 @@
 //! the given exit status. Without the feature it just halts the core, so the
 //! same kernel is safe to run on real hardware, where a semihosting call
 //! would trap.
+//!
+//! Hypervisor.framework (`-accel hvf`, feature `hvf`) does not implement
+//! semihosting: there [`exit`] prints `[exit] <code>` and powers the
+//! machine off through PSCI, and the runner reads the status from the log.
 
 /// Terminate the emulator with `code` (or halt without the feature).
 pub fn exit(code: u32) -> ! {
-    #[cfg(feature = "semihosting")]
+    #[cfg(all(feature = "semihosting", feature = "hvf"))]
+    {
+        use core::fmt::Write;
+        let _ = writeln!(crate::console::PanicWriter, "[exit] {}", code);
+        crate::platform::psci::system_off()
+    }
+    #[cfg(all(feature = "semihosting", not(feature = "hvf")))]
     {
         const SYS_EXIT_EXTENDED: u64 = 0x20;
         const ADP_STOPPED_APPLICATION_EXIT: u64 = 0x20026;
@@ -23,6 +33,9 @@ pub fn exit(code: u32) -> ! {
             );
         }
     }
-    let _ = code;
-    super::halt()
+    #[cfg(not(all(feature = "semihosting", feature = "hvf")))]
+    {
+        let _ = code;
+        super::halt()
+    }
 }

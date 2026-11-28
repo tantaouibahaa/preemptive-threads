@@ -7,6 +7,7 @@
 use core::sync::atomic::{AtomicBool, Ordering};
 
 const CPU_ON_64: u64 = 0xc400_0003;
+const SYSTEM_OFF: u64 = 0x8400_0008;
 
 static USE_SMC: AtomicBool = AtomicBool::new(false);
 
@@ -46,4 +47,10 @@ fn call(fid: u64, a1: u64, a2: u64, a3: u64) -> i64 {
 /// status code (0 = success).
 pub fn cpu_on(mpidr: u64, entry: usize, context: u64) -> i64 {
     call(CPU_ON_64, mpidr, entry as u64, context)
+}
+
+/// Power the machine off (QEMU exits with status 0).
+pub fn system_off() -> ! {
+    call(SYSTEM_OFF, 0, 0, 0);
+    crate::arch::halt()
 }

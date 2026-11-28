@@ -30,6 +30,14 @@ semihosting = []
 # baud (about 87 us per byte, 16-byte FIFO), to find code that only works
 # because QEMU's UART is instant.
 slow-uart = []
+# QEMU virt only: drive a GICv3 (`-M virt,gic-version=3`) instead of a GICv2.
+# Apple's Hypervisor.framework (`-accel hvf`) only offers a GICv3.
+gicv3 = []
+# QEMU virt only: use the EL1 virtual timer (CNTV, PPI 27) instead of the
+# physical one; the timer HVF gives a guest.
+timer-virt = []
+# Both of the above: what `make ... ACCEL=hvf` builds.
+hvf = ["gicv3", "timer-virt"]
 
 [profile.dev]
 panic = "abort"

@@ -144,6 +144,14 @@ __pt_el_to_el1:
     msr     vpidr_el2, x9
     mrs     x9, mpidr_el1
     msr     vmpidr_el2, x9
+.if {gicv3}
+    // GICv3: let EL1 use the system-register CPU interface (ICC_SRE_EL2:
+    // SRE | DFB | DIB | Enable), no virtual interrupts (ICH_HCR_EL2).
+    mov     x9, #0xf
+    msr     icc_sre_el2, x9
+    isb
+    msr     ich_hcr_el2, xzr
+.endif
     ldr     x9, ={sctlr_off}
     msr     sctlr_el1, x9
     mov     x9, #0x3c5              // EL1h, DAIF masked
@@ -206,6 +214,7 @@ __pt_boot_dtb:
     sctlr_on = const super::mmu::SCTLR_MMU_ON,
     sctlr_off = const super::mmu::SCTLR_MMU_OFF,
     sctlr_el2 = const SCTLR_EL2_OFF,
+    gicv3 = const cfg!(feature = "gicv3") as u8,
 );
 
 /// SCTLR_EL2 while the boot code runs at EL2: the ARMv8.0 RES1 bits only
