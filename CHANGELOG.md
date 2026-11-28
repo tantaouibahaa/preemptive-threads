@@ -52,10 +52,11 @@ kernel and `user/` holds the programs.
   - `primes`, `mandel` (4 worker processes over pipes), `stress`,
     `crash`, `spin`, `sleep`, `rm`, `mkdir` and `hello`.
 - Tests:
-  - `os/examples/os_test.rs`, 21 OS tests: faults, isolation, ASIDs,
-    32 processes over 4 cores, VFS, pipes, `EINTR`, the line discipline,
-    Ctrl-C, a shell session, and resources back at their baseline.
-  - `scripts/shell-session.py`, 17 checks typed into the real serial
+  - `os/examples/os_test.rs`, 28 OS tests: faults, isolation, ASIDs,
+    32 processes over 4 cores, process and file-system limits, VFS, pipes,
+    `EINTR`, the line discipline, Ctrl-C, job control, a shell session,
+    and resources back at their baseline.
+  - `scripts/shell-session.py`, 21 checks typed into the real serial
     port.
   - `make test` runs the thread tests, the OS tests and the shell session
     on `virt`, `virt-el2` and `raspi3b`, locally and in CI.
@@ -70,7 +71,8 @@ kernel and `user/` holds the programs.
   firmware, device tree and `disable-bt` overlay of one pinned firmware
   release, `config.txt`, `README.txt`, `SHA256SUMS`), each image checked
   for semihosting calls and Crypto-extension instructions; `make
-  sdkit-sync` copies it into a folder.
+  sdkit-sync` copies it into a folder. The images are also checked for
+  Cortex-A53 erratum 835769 pairs (`scripts/a53-835769-check.py`).
 - `uart0.img` (`tools/uart0`): a few hundred bytes of assembly that set
   up GPIO14/15 and the PL011, print a line every second, report received
   bytes and toggle the ACT LED, to check wiring and `config.txt` first.
@@ -84,6 +86,25 @@ kernel and `user/` holds the programs.
   that no stray interrupt fired (`stray_irqs`).
 
 ### Changed
+- pt-os limits, so user programs cannot take the kernel down: file
+  contents may use 24 MiB of heap, at most 2048 inodes and 256 pipes
+  (`ENOSPC`/`ENFILE` beyond); a process may have 64 children and map a
+  quarter of RAM; 4 process-table slots and 4 MiB of frames are kept for
+  the kernel, so it can always restart the shell.
+- pt-os: `/bin`, `/dev` and `/etc` are read-only for processes (`EROFS`;
+  devices can still be written). A trailing `/` on a non-directory is
+  `ENOTDIR`.
+- pt-os job control: the shell the kernel starts leads the console's
+  session. Only the foreground group may read the console or switch raw
+  mode; other processes wait until they are the foreground. `setfg` is
+  limited to the session leader, the foreground group and whoever set the
+  current foreground, and returns the previous group; a `spawn` group must
+  be new, the caller's own or one of its session.
+- pt-os: exit codes keep their low 8 bits (POSIX); pids wrap around below
+  `i32::MAX`, skipping pids still in use.
+- Threads run with SErrors unmasked; a kernel SError is reported at EL1
+  with its syndrome decoded and the thread it hit.
+- `Builder::cpu` with a core that is not online fails with `InvalidCpu`.
 - The README leads with pt-os. The library documentation is shorter,
   and the real-Pi guide includes `kernel_address=0x80000`.
 - The workspace crates are versioned 2.0.0.
@@ -103,6 +124,32 @@ kernel and `user/` holds the programs.
   pull-up/down sequence waits on the counter.
 - No AES/SHA instructions: `cortex-a53` implies the Crypto extension, which
   the BCM2837 lacks.
+- Scheduler: a core's current priority is published under its run-queue
+  lock and wake-ups decide on preemption under it, and `finish_switch`
+  clears `on_cpu` before looking at the state, so a woken thread can no
+  longer be stranded behind a lower-priority thread (under FIFO,
+  forever). Priority-inheritance boosts are serialised with queueing, so
+  a boost cannot land in the old band.
+- Scheduler: a thread's core and switch-in time are stored before it is
+  marked running; the idle loop looks for work again before `wfi`;
+  `Thread::cpu_time` never goes backwards; an early or spurious timer
+  interrupt no longer counts as a tick; `sleep(Duration::MAX)` sleeps
+  instead of panicking.
+- pt-os: a console read no longer returns a false end of file when two
+  readers are woken for one line; `readdir` no longer skips an entry it
+  could not copy out; a child spawned while its group is being killed
+  (Ctrl-C) is refused or killed too.
+- Boot: VTTBR_EL2 is written (VMID 0 on every core, so broadcast TLB
+  invalidations reach all of them), TPIDRRO_EL0 is zeroed and TCR_EL1.TG1
+  no longer uses a reserved encoding. The firmware's x0 (the device tree)
+  is kept (`arch::boot::firmware_dtb`).
+- PL011 init (kernel and `uart0.img`) lets the firmware's last bytes go
+  out before disabling the UART (it used to wait for BUSY with the UART
+  disabled, which can hang), flushes the FIFOs and masks every interrupt.
+  The BCM2836 AXI-outstanding interrupt is disabled at 0x30 (0x2C is the
+  counters).
+- Cortex-A53 erratum 835769 (the Pi Zero 2 W is r0p4): built with the
+  `fix-cortex-a53-835769` target feature.
 
 ### Not yet verified
 - Real Raspberry Pi Zero 2 W hardware. Everything is verified on QEMU

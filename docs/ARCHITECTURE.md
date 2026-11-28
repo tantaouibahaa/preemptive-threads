@@ -20,7 +20,7 @@ process lifecycle.
   __pt_el_to_el1  ◄─────────────────────┘
        │   EL3: SCR_EL3 (NS, RW, HCE), CPTR_EL3 = MDCR_EL3 = 0, eret to EL2
        │   EL2: every register written in full (hardware reset values are
-       │        UNKNOWN): SCTLR_EL2 = RES1, HCR_EL2.RW,
+       │        UNKNOWN): SCTLR_EL2 = RES1, HCR_EL2.RW, VTTBR_EL2 = 0 (VMID 0),
        │        CNTHCTL_EL2 = EL1PCEN|EL1PCTEN, CNTVOFF_EL2 = 0, EL2 timer off,
        │        MDCR_EL2 = HPMN only (no traps), CPTR_EL2 (no FP trap),
        │        HSTR_EL2 = 0, VPIDR/VMPIDR_EL2, SCTLR_EL1 = RES1 (MMU off),
@@ -30,7 +30,7 @@ process lifecycle.
        │
   core 0 only: BOOT_L1[0] = &BOOT_L2 | table
        ▼
-  __pt_cpu_setup: CPACR_EL1.FPEN, MDSCR_EL1 = PMUSERENR_EL0 = 0, EL1 timers off,
+  __pt_cpu_setup: CPACR_EL1.FPEN, MDSCR_EL1 = PMUSERENR_EL0 = TPIDRRO_EL0 = 0, EL1 timers off,
                   MAIR/TCR/TTBR0, TLB + I-cache invalidate,
                   SCTLR_EL1 = M | C | I, VBAR_EL1
        │
@@ -64,7 +64,11 @@ enables the MMU with an identity map on every core before any Rust code runs.
 The translation tables are `static` data built by `const fn`s; assembly only
 patches one descriptor.
 
-* 4 KiB granule, 39-bit VA (T0SZ = 25), walk starts at level 1.
+* 4 KiB granule, 39-bit VA (T0SZ = 25), walk starts at level 1. TTBR1
+  walks are off (EPD1).
+* VTTBR_EL2 is written at boot when the kernel enters at EL2: EL1&0 TLB
+  entries are tagged with the VMID even with stage 2 off, and broadcast
+  invalidations only reach entries with the same VMID.
 * MAIR: index 0 = Device-nGnRnE, index 1 = Normal WB RW-allocate.
 * RAM is Normal, Inner Shareable; MMIO is Device, PXN/UXN.
 * Every kernel mapping is EL1-only (AP[2:1] = 00), UXN and global (nG = 0).
@@ -126,8 +130,10 @@ There is exactly one switch routine, `__pt_switch(&prev.saved_sp, next.saved_sp,
   threads are indistinguishable to the scheduler.
 * **New threads** get a SwitchFrame whose x30 is `__pt_thread_entry` and
   whose x19 is the TCB. It calls `thread_start`, which finishes the switch
-  bookkeeping, unmasks IRQs, runs the closure, publishes the result and
-  exits.
+  bookkeeping, unmasks SErrors and IRQs, runs the closure, publishes the
+  result and exits. Threads and idle loops run with SErrors unmasked, so
+  an SError caused by kernel code is taken (fatal, with its syndrome
+  decoded) where it happened.
 
 `handoff` carries a strong reference to the previous thread across the switch.
 The thread that resumes calls `finish_switch(prev)`, which clears
@@ -193,18 +199,32 @@ that may be taken from IRQ context (`IrqSpinLock`) mask IRQs while held.
   with the shortest queue.
 * **Preemption between cores**: if the new thread outranks what the target
   core runs (or the target is idle), the target gets `need_resched` and an
-  IPI.
+  IPI. The decision is made with the target's run queue locked.
 * **Pick**: the highest non-empty band of the local queue, round-robin within
   the band, then work stealing (`try_steal_work`), then the idle thread.
+  What the core is about to run (`current_prio`, `is_idle`, the thread id,
+  the thread's `last_cpu`) is published under its run-queue lock together
+  with the pick; while it steals, it looks idle. So a thread queued there
+  at the same time is either picked or sees the new priority and kicks
+  the core: it can never sit behind a lower-priority thread unnoticed.
+* **Priority changes** (inheritance boosts) store the new priority before
+  looking where the thread is queued or running; queueing and picking
+  store where it went before reading the priority. A boost is applied
+  under that core's run-queue lock (re-checking `rq_cpu`), so it cannot
+  land in the old band.
 * **`on_cpu`**: a thread stays `on_cpu` from the moment it is picked until the
   next thread on that core has finished switching away from it. Pick and
   steal skip such threads, so a thread whose registers are still being saved
   is never resumed elsewhere, and cores never spin waiting for each other.
-  When `finish_switch` clears `on_cpu` for a thread queued on an idle core,
-  it kicks that core.
+  `finish_switch` clears `on_cpu` before it reads the thread's state (a
+  waker does the opposite, all SeqCst); if the thread is already queued on
+  another core that it outranks (or that is idle), it kicks that core.
 * **Policies**: round-robin charges one tick per timer interrupt and
   reschedules when the slice runs out and another thread is waiting. FIFO
-  never rotates within a band. A higher band always preempts.
+  never rotates within a band. A higher band always preempts. A timer
+  interrupt before the tick is due is not a tick: the handler re-arms the
+  comparator and returns.
+* **Affinity** to a core that is not online is refused at spawn time.
 
 ### Blocking
 
@@ -335,6 +355,10 @@ above, unchanged.
 * **ASID exhaustion** is handled the simple way: 255 ASIDs (1-255), one per
   live process. When all are in use `spawn` fails with `EAGAIN`; the
   process table is capped at the same number. No generation rollover.
+* **Per-process limits**: a process may have 64 children (running or not
+  yet waited for) and map a quarter of the frames; the last 4 table slots
+  and 4 MiB of frames are only for the kernel, so restarting the shell
+  always works.
 * **Frames** come from `mem::frame`: all RAM from the end of the kernel
   image (boot stacks and heap included) to `memory_map::RAM_END`
   (virt: 512 MiB, the `-m` the scripts pass; Pi: 448 MiB, below the GPU
@@ -423,6 +447,9 @@ failure. The table is in `os/src/syscall.rs`:
   holds do not leak into children (which would keep readers from ever
   seeing end of file).
 * `wait` flag 1 = do not block (returns 0 if no child has exited yet).
+* `exit` keeps the low 8 bits of the code, as in POSIX; negative statuses
+  (signals) only come from the kernel.
+* `setfg` returns the previous foreground group (see job control below).
 * `procinfo` fills 48-byte entries (pid, parent, group, state `R`/`Q`/`S`/`Z`,
   core, mask of cores used, CPU time, mapped pages, open fds, name);
   `sysinfo` gives uptime, free frames and per-core ticks, idle ticks and
@@ -477,7 +504,16 @@ core. The wait is interruptible, so `kill` and Ctrl-C end it with `EINTR`.
   `/dev/null`), each behind a blocking mutex. It is writable: `open` with
   create/truncate/append, `mkdir`, `unlink`, `readdir`, `stat`. Paths are
   absolute or relative to the process's working directory; `.` and `..` are
-  resolved lexically.
+  resolved lexically; a trailing `/` (or final `.`/`..`) must name a
+  directory (`ENOTDIR`). `/bin`, `/dev` and `/etc` are read-only for
+  processes (`EROFS`; devices there can still be opened for writing).
+  `readdir` moves past an entry only after it was copied out.
+* **Limits** keep user programs from exhausting the 64 MiB kernel heap:
+  file contents may hold 24 MiB of it in all (counted by allocated
+  capacity, grown with `try_reserve`), the tree at most 2048 inodes, and
+  there are at most 256 pipes (4 KiB each). Hitting one gives `ENOSPC`
+  (`ENFILE` for pipes); the space comes back when the last reference
+  goes.
 * The **initrd** is a cpio "newc" archive that `os/build.rs` generates at
   build time from the user programs (`/bin/*`) and `user/rootfs/`
   (`/etc/motd`, `/tmp`), embedded with `include_bytes!` and unpacked into
@@ -528,8 +564,22 @@ end going away (every fd closed, every holder exited) wakes the other side.
 The IRQ handler only queues bytes: echo (which takes the console lock) and
 killing processes (kernel locks, freeing memory) happen on the console
 thread. The shell gives every job its own process group and makes it the
-foreground group with `setfg` while it waits for it; setting the foreground
-to 0 also puts the console back into line mode, in case a job left it raw.
+foreground group with `setfg` while it waits for it; any change of the
+foreground puts the console back into line mode, in case a job left it raw.
+
+**Sessions.** The shell the kernel starts is the session leader that owns
+the console; every process it starts (and theirs) is in its session. While
+a session owns the console, only the foreground group (the one set with
+`setfg`, or the leader's own when none is) may read it or switch raw mode;
+any other process waits, interruptibly, until it is the foreground (like a
+Unix job stopped by SIGTTIN/SIGTTOU). That also covers a job that reads
+before its shell has made it the foreground. `setfg` may be called by the
+leader (0 or any group of its session), by the foreground group, or by the
+process that set the current foreground (to take it back, as a nested
+shell does); a non-leader may only choose its own group or one led by its
+own child. A `spawn` group must be 0 (new), the caller's own or a group of
+its session. When the leader exits, the console has no session until the
+kernel starts the next shell.
 Output to fd 1/2 is written to the PL011 under the console lock, one
 `write` at a time, so lines from different processes do not interleave.
 
@@ -596,6 +646,14 @@ pipeline's status is its last stage's, a command not found is 127);
  wait(pid) by the parent: removes the zombie, returns (pid, status)
 ```
 
+Pids count up to `i32::MAX` and then wrap around to 1, skipping any pid
+still in use as a pid, process group or session.
+
+A process spawned while its parent or its group is being killed (Ctrl-C
+during a spawn) is refused with `EINTR`: `spawn` checks for a kill after
+inserting the child, and `kill_group` looks for new members once more
+after killing the ones it found, so one of the two always sees the other.
+
 `kill` sets a flag and calls `Thread::interrupt`. If the process is
 running user code on some core, that core gets a reschedule IPI and the
 EL0 IRQ path returns from `run_user` instead of resuming it (measured at
@@ -609,30 +667,36 @@ killed, -2 Ctrl-C, -11 segfault, -4 illegal instruction, -7 alignment,
 ### Tests
 
 `os/examples/os_test.rs` (`make test-os`) unpacks the initrd plus the test
-programs from `user/tests/` (in `/test`) and runs 21 checks: exit codes
-through `wait`, writes to kernel memory, executing kernel code and
-undefined instructions killing only the process, isolation (another
-process's heap address faults; the same VA maps to different frames and
-ASIDs), `sbrk` growth and shrink, a syscall-free busy loop being preempted
-and killed, TPIDR_EL0 and FP state across preemption, 32 processes over all
-4 cores, rejected ELF images, ASID exhaustion; then the file system
-(create/write/append/truncate, directories, `readdir`, relative paths,
-error cases), fd inheritance with shared offsets and `dup2`, pipe EOF and
-`EPIPE` (including a writer blocked on a full pipe), `EINTR`: a kernel
-thread's pipe read interrupted, and processes killed while blocked in
-console read, pipe read, pipe write and sleep, `procinfo` through `ps`,
-the line discipline (bytes injected into the same queue the UART interrupt
-fills), Ctrl-C, a whole shell session, and finally the frame and ASID
-counts back at their baseline.
+programs from `user/tests/` (in `/test`) and runs 28 checks: exit codes
+through `wait` (low 8 bits), writes to kernel memory, executing kernel
+code and undefined instructions killing only the process, isolation
+(another process's heap address faults; the same VA maps to different
+frames and ASIDs), `sbrk` growth and shrink, a syscall-free busy loop being
+preempted and killed, TPIDR_EL0 and FP state across preemption, 32
+processes over all 4 cores, rejected ELF images, ASID exhaustion, the
+reserved process slots and the per-process memory cap, pid wrap-around;
+then the file system (create/write/append/truncate, directories,
+`readdir`, relative paths, error cases, read-only trees, trailing `/`,
+filling `/tmp` until `ENOSPC` and getting the space back), fd inheritance
+with shared offsets and `dup2`, pipe EOF and `EPIPE` (including a writer
+blocked on a full pipe), the pipe limit, `EINTR`: a kernel thread's pipe
+read interrupted, and processes killed while blocked in console read, pipe
+read, pipe write and sleep, `procinfo` through `ps`, the line discipline
+(bytes injected into the same queue the UART interrupt fills), two
+readers on the console, Ctrl-C, Ctrl-C racing with `spawn`, job control
+(`jobctl leader`: who may `setfg`, a background job waiting to switch raw
+mode, `spawn` groups, the child limit), a whole shell session, and finally
+the frame, ASID, process and file-system counts back at their baseline.
 
 `scripts/shell-session.py` (`make test-shell`) boots the real pt-os image
 with QEMU's serial port on a pipe and types a session into it a character
 at a time, through the PL011 receive interrupt: `echo hi | wc`, `ls /bin`,
 `primes 100000 &` and `wait`, `cat /etc/motd > /tmp/x` and `cat /tmp/x`,
 `>>`, `<`, a 3-stage pipeline, `crash` (exactly one fault line, with the
-address and pc; the shell survives), `;` and `&&`, `mandel`, Ctrl-C on a
-running `spin`, and Ctrl-C during `wait` for a background `spin` (17
-checks). It runs on virt, virt-el2 and raspi3b in CI.
+address and pc; the shell survives), `;` and `&&`, `mandel`, `rm
+/bin/hello` (read-only), a background `cat &` that must not take the
+shell's input, `top -n 1` in raw mode, Ctrl-C on a running `spin`, and
+Ctrl-C during `wait` for a background `spin` (21 checks). It runs on virt, virt-el2 and raspi3b in CI.
 
 `scripts/shell-session.py --record=FILE.cast` types a shorter demo at human
 speed (every step still checked) and saves the serial output with its
