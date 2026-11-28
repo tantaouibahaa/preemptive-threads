@@ -35,6 +35,21 @@ pub const STACK_BOTTOM: u64 = STACK_TOP - STACK_SIZE;
 pub const HEAP_LIMIT: u64 = STACK_BOTTOM - PAGE_SIZE;
 /// Lowest address a program may be loaded at.
 pub const IMAGE_MIN: u64 = USER_BASE + 0x10_0000;
+/// Frames user allocations (`sbrk`, `spawn` by a process) always leave
+/// free, so the kernel can still start a shell when programs have used up
+/// everything else (4 MiB).
+pub const FRAME_RESERVE: usize = 1024;
+
+/// Most pages one process may have mapped: a quarter of the frames.
+pub fn max_process_pages() -> usize {
+    preemptive_threads::mem::frame_stats().total / 4
+}
+
+/// Whether user code may take `n` more frames now.
+pub fn user_frames_available(n: usize) -> bool {
+    preemptive_threads::mem::frame_stats().free >= n + FRAME_RESERVE
+}
+
 /// Most argument bytes `spawn` accepts (strings plus pointers).
 pub const ARG_MAX: usize = 8 * 1024;
 
@@ -239,6 +254,12 @@ impl Mm {
             return Err(Errno::ENOMEM);
         }
         let (old_top, new_top) = (page_up(old), page_up(new));
+        if new_top > old_top {
+            let pages = ((new_top - old_top) / PAGE_SIZE) as usize;
+            if self.mapped_pages() + pages > max_process_pages() || !user_frames_available(pages) {
+                return Err(Errno::ENOMEM);
+            }
+        }
         let mut va = old_top;
         while va < new_top {
             if let Err(e) = self.space.map(va, PagePerms::RW) {

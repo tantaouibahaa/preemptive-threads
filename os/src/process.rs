@@ -44,6 +44,11 @@ pub type Pid = u32;
 pub const STATUS_KILLED: i32 = -9;
 /// Most processes alive at once (one ASID each).
 pub const MAX_PROCS: usize = USER_ASIDS;
+/// Table slots only the kernel may fill, so it can always start a new
+/// shell however many processes user programs have started.
+pub const RESERVED_PROCS: usize = 4;
+/// Most children (running or not yet waited for) one process may have.
+pub const MAX_CHILDREN: usize = 64;
 /// Kernel stack of a process thread.
 const KERNEL_STACK: usize = 32 * 1024;
 
@@ -276,7 +281,9 @@ pub fn resolve_program(cwd: &str, path: &str) -> Result<(String, Arc<Inode>), Er
 /// Create a process running `image` with arguments `argv` and make it
 /// runnable. Returns its pid.
 pub fn spawn(image: Image<'_>, argv: &[&[u8]], opts: SpawnOptions) -> Result<Pid, Errno> {
-    if count() >= MAX_PROCS {
+    // Checked again (exactly) when the process goes into the table.
+    let limit = if opts.parent == 0 { MAX_PROCS } else { MAX_PROCS - RESERVED_PROCS };
+    if count() >= limit {
         return Err(Errno::EAGAIN);
     }
     let cwd = opts.cwd.clone().unwrap_or_else(|| String::from("/"));
@@ -302,6 +309,12 @@ pub fn spawn(image: Image<'_>, argv: &[&[u8]], opts: SpawnOptions) -> Result<Pid
     let p = {
         let mut t = TABLE.lock();
         let parent = if opts.parent == 0 { None } else { Some(t.get(&opts.parent).cloned().ok_or(Errno::ESRCH)?) };
+        if t.len() >= limit {
+            return Err(Errno::EAGAIN);
+        }
+        if parent.is_some() && t.values().filter(|c| c.parent() == opts.parent).count() >= MAX_CHILDREN {
+            return Err(Errno::EAGAIN);
+        }
         let pgid = match (opts.pgid, &parent) {
             (Some(0), _) | (None, None) => pid,
             (Some(g), _) => g,

@@ -76,6 +76,7 @@ fn main() {
         ("procs_32_across_cores", procs_32_across_cores),
         ("elf_rejected", elf_rejected),
         ("asid_exhaustion", asid_exhaustion),
+        ("process_limits", process_limits),
         ("vfs_files_and_dirs", vfs_files_and_dirs),
         ("fs_limits", fs_limits),
         ("fd_inheritance", fd_inheritance),
@@ -392,6 +393,37 @@ fn asid_exhaustion() -> TestResult {
     let (_, status, _) = run("hello", &[])?;
     ensure!(status == 0, "hello after exhaustion exited with {}", status);
     Ok(format!("{} live processes, then EAGAIN; killed and reaped all in {} ms; ASIDs reusable", pids.len(), reaped.as_millis()))
+}
+
+/// Spawning many processes cannot take the kernel's last slots or frames,
+/// and one process cannot map more than its share of memory.
+fn process_limits() -> TestResult {
+    // Fill the table, from the kernel, up to the user programs' limit
+    // minus one; a process then may not spawn, the kernel still may.
+    let mut pids = Vec::new();
+    while process::count() + 1 < process::MAX_PROCS - process::RESERVED_PROCS {
+        pids.push(pt_os::spawn(Image::Named("/test/secret"), &[b"secret", b"quiet"], SpawnOptions::default()).map_err(|e| format!("filler: {:?}", e))?);
+    }
+    let r = run("jobctl", &["spawnone"]);
+    let hello = run("hello", &[]);
+    for &p in &pids {
+        let _ = pt_os::kill(p);
+    }
+    for &p in &pids {
+        wait(p)?;
+    }
+    let (_, st, out) = r?;
+    ensure!(st == 0, "a process could spawn into the reserved slots (jobctl status {}, {:?})", st, out);
+    let (_, hs, _) = hello?;
+    ensure!(hs == 0, "the kernel could not spawn into the reserved slots");
+    // One process maps at most a quarter of RAM.
+    let (_, st, out) = run("sbrk", &["hog"])?;
+    let mib: usize = out.trim().strip_prefix("hog: ").and_then(|s| s.strip_suffix(" MiB")).and_then(|s| s.parse().ok()).ok_or_else(|| format!("sbrk hog said {:?}", out))?;
+    let cap = pt_os::mm::max_process_pages() * 4096 >> 20;
+    ensure!(st == 0 && mib + 1 >= cap && mib <= cap, "sbrk hog got {} MiB (cap {} MiB)", mib, cap);
+    let (_, hs, _) = run("hello", &[])?;
+    ensure!(hs == 0, "hello after sbrk hog exited {}", hs);
+    Ok(format!("{} processes: user spawn EAGAIN, kernel spawn ok; sbrk stopped at {} MiB of {} MiB", process::count() + pids.len(), mib, cap))
 }
 
 /// The ramfs, the inode table and the pipes are bounded; filling them gives

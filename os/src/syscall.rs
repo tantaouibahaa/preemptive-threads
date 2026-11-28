@@ -352,6 +352,10 @@ fn sys_spawn(p: &Process, path: u64, argv: u64, attr: u64) -> Result<i64, Errno>
             pgid = Some(group);
         }
     }
+    // Leave the kernel enough memory to start a shell.
+    if !crate::mm::user_frames_available(64) {
+        return Err(Errno::ENOMEM);
+    }
     let name = core::str::from_utf8(&path).map_err(|_| Errno::ENOENT)?;
     let argv: Vec<&[u8]> = args.iter().map(|a| a.as_slice()).collect();
     let opts = SpawnOptions {

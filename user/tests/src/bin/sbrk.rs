@@ -1,6 +1,7 @@
 //! Grows and shrinks the heap with sbrk and checks the memory. Exits 0 on
 //! success, or the number of the failed step. `sbrk fault` additionally
-//! touches memory that was given back, which must kill it.
+//! touches memory that was given back, which must kill it; `sbrk hog`
+//! grows the heap 1 MiB at a time until refused and prints how far it got.
 #![no_std]
 #![no_main]
 
@@ -16,6 +17,15 @@ fn pattern(i: u64) -> u8 {
 ulib::entry!(main);
 
 fn main(args: Args) -> i32 {
+    if args.get(1) == Some(b"hog") {
+        // Grow until the kernel says no (the per-process page limit).
+        let mut mib = 0u64;
+        while ulib::sbrk(1 << 20) > 0 {
+            mib += 1;
+        }
+        println!("hog: {} MiB", mib);
+        return 0;
+    }
     let base = ulib::sbrk(0);
     if base <= 0 || base % 4096 != 0 {
         return 1;
