@@ -881,6 +881,11 @@ pub(crate) fn idle_loop() -> ! {
         let cpu = this_cpu();
         if cpu.need_resched.load(Ordering::Relaxed) || cpu.nr_queued.load(Ordering::Relaxed) > 0 {
             schedule();
+            // Back on the idle thread: work may have been queued, or a kick
+            // without an IPI (from this core) may have come in, since the
+            // pick. Look again (taking any pending IRQ) before sleeping.
+            arch::irq_enable();
+            continue;
         }
         // WFI with IRQs masked still wakes on a pending interrupt, which is
         // then taken as soon as IRQs are unmasked: no lost wake-ups.
