@@ -32,6 +32,7 @@ pub mod nr {
     pub const GETCWD: u64 = 23;
     pub const STAT: u64 = 24;
     pub const IOCTL: u64 = 25;
+    pub const HWINFO: u64 = 26;
 }
 
 /// Error numbers (positive; system calls return them negated).

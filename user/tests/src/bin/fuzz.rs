@@ -37,7 +37,7 @@ const USER_BASE: u64 = 0x40_0000_0000;
 const USER_END: u64 = 0x41_0000_0000;
 const STACK_BOTTOM: u64 = USER_END - 64 * 1024;
 const MAX_FDS: u64 = 32;
-const NSYS: usize = 28; // syscall numbers 0..=25, plus 2 out of range
+const NSYS: usize = 29; // syscall numbers 0..=26, plus 2 out of range
 const SCRATCH: usize = 5 * PAGE as usize;
 /// After the scratch area: what a valid call may write past a pointer we
 /// handed out (a 4 KiB read chunk, `procinfo` of 255 processes) lands
@@ -462,9 +462,9 @@ impl Worker {
     /// A random system call with random arguments.
     fn raw(&mut self) {
         let n = match self.rng.below(20) {
-            0 => 26 + self.rng.below(10),
+            0 => 27 + self.rng.below(10),
             1 => self.rng.next(),
-            _ => 1 + self.rng.below(25),
+            _ => 1 + self.rng.below(26),
         };
         let (mut a, mut b, mut c) = (self.rng.next(), self.rng.next(), self.rng.next());
         if !self.rng.chance(5) {
@@ -492,7 +492,7 @@ impl Worker {
                 }
                 nr::SLEEP => a = if self.rng.chance(500) { self.rng.next() } else { self.rng.below(2_000_000) },
                 nr::SBRK => a = self.rng.below(1 << 20).wrapping_sub(1 << 19),
-                nr::PIPE | nr::SYSINFO => a = self.ptr(),
+                nr::PIPE | nr::SYSINFO | nr::HWINFO => a = self.ptr(),
                 nr::DUP2 => {
                     a = self.fd();
                     b = self.fd();

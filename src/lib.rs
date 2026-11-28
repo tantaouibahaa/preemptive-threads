@@ -64,7 +64,7 @@ pub mod thread;
 pub mod time;
 
 pub use errors::SpawnError;
-pub use kernel::{boot_el, start, stats, stray_irqs, Config, CpuStats, KernelStats};
+pub use kernel::{boot_el, boot_info, start, stats, stray_irqs, BootInfo, Config, CpuStats, KernelStats};
 pub use sched::{priority, SchedPolicy, ThreadId, ThreadState};
 pub use thread::{current_cpu, current_thread_id, sleep, spawn, yield_now, Builder, JoinHandle, Thread};
 pub use time::{Duration, Instant};
@@ -75,5 +75,5 @@ fn panic(info: &core::panic::PanicInfo<'_>) -> ! {
     kernel::stop_other_cpus();
     use core::fmt::Write;
     let _ = writeln!(console::PanicWriter, "\n*** PANIC on cpu {}: {}", arch::cpu_id(), info);
-    arch::semihosting::exit(101)
+    kernel::fatal_stop(101)
 }

@@ -5,8 +5,9 @@
 //!   them, sharing a `Mutex`-protected total;
 //! - a producer/consumer pair talks over a bounded channel;
 //! - a monitor thread prints per-core statistics every second;
-//! - on the Pi, a thread blinks the green ACT LED (GPIO 29) at 2 Hz, so
-//!   you can see the scheduler running even without a serial cable.
+//! - on the Pi, a thread blinks the green ACT LED (GPIO 29) at 2 Hz in
+//!   place of the kernel's 1 Hz heartbeat, so you can see the scheduler
+//!   running even without a serial cable.
 //!
 //! Build `kernel8.img` with `make kernel8.img` and see the README for how
 //! to put it on an SD card.
@@ -37,7 +38,7 @@ fn main() {
     println!("[main] {} cores online", pt::stats().cpus_online());
 
     #[cfg(not(feature = "qemu-virt"))]
-    Builder::new().name("led").priority(priority::HIGH).spawn(led::blink).unwrap();
+    Builder::new().name("led").priority(priority::HIGH).spawn(blink).unwrap();
 
     Builder::new().name("monitor").priority(priority::HIGH).spawn(monitor).unwrap();
 
@@ -103,29 +104,15 @@ fn monitor() {
     }
 }
 
+/// The ACT LED at 2 Hz from a thread (instead of the kernel's 1 Hz
+/// heartbeat on the timer tick), so the blinking shows the scheduler at work.
 #[cfg(not(feature = "qemu-virt"))]
-mod led {
-    use core::ptr::write_volatile;
-    use preemptive_threads::{thread, Duration};
-
-    const GPFSEL2: usize = 0x3f20_0008;
-    const GPSET0: usize = 0x3f20_001c;
-    const GPCLR0: usize = 0x3f20_0028;
-    const ACT_LED: u32 = 29; // Pi Zero 2 W activity LED
-
-    pub fn blink() {
-        // SAFETY: GPIO MMIO; only pin 29's function bits are changed.
-        unsafe {
-            let sel = core::ptr::read_volatile(GPFSEL2 as *const u32);
-            write_volatile(GPFSEL2 as *mut u32, (sel & !(7 << 27)) | (1 << 27));
-        }
-        loop {
-            // SAFETY: set/clear registers only affect pin 29.
-            unsafe { write_volatile(GPSET0 as *mut u32, 1 << ACT_LED) };
-            thread::sleep(Duration::from_millis(250));
-            // SAFETY: as above.
-            unsafe { write_volatile(GPCLR0 as *mut u32, 1 << ACT_LED) };
-            thread::sleep(Duration::from_millis(250));
-        }
+fn blink() {
+    pt::platform::set_heartbeat(false);
+    loop {
+        pt::platform::set_act_led(true);
+        thread::sleep(Duration::from_millis(250));
+        pt::platform::set_act_led(false);
+        thread::sleep(Duration::from_millis(250));
     }
 }

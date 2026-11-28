@@ -102,6 +102,7 @@ fn main() {
         ("fpu_state_preserved", fpu_state_preserved),
         ("console_write_keeps_irqs_on", console_write_keeps_irqs_on),
         ("memory_map", memory_map),
+        ("act_led_heartbeat", act_led_heartbeat),
         ("cpu_time_monotonic", cpu_time_monotonic),
         ("serror_unmasked", serror_unmasked),
         ("early_timer_irq_ignored", early_timer_irq_ignored),
@@ -799,6 +800,41 @@ fn memory_map() -> TestResult {
     }
     #[cfg(feature = "qemu-virt")]
     Ok(format!("ram ends at {:#x}", end))
+}
+
+/// On the Pi, GPIO29 (the Zero 2 W's ACT LED) is an output and core 0's
+/// timer tick toggles it every 500 ms: read back from GPFSEL2 and GPLEV0
+/// (QEMU `raspi3b` records the level of an output pin there). QEMU `virt`
+/// has no such GPIO, and the kernel does not touch one.
+fn act_led_heartbeat() -> TestResult {
+    #[cfg(not(feature = "qemu-virt"))]
+    {
+        use core::ptr::read_volatile;
+        const GPFSEL2: usize = 0x3f20_0008;
+        const GPLEV0: usize = 0x3f20_0034;
+        // SAFETY: GPIO MMIO reads have no side effects.
+        let fsel = (unsafe { read_volatile(GPFSEL2 as *const u32) } >> 27) & 7;
+        ensure!(fsel == 1, "GPIO29 function {:#05b}, not output", fsel);
+        // SAFETY: as above.
+        let level = || (unsafe { read_volatile(GPLEV0 as *const u32) } >> 29) & 1;
+        let start = Instant::now();
+        let mut last = level();
+        let mut flips: Vec<Instant> = Vec::new();
+        while flips.len() < 3 && start.elapsed() < Duration::from_millis(2000) {
+            thread::sleep(Duration::from_millis(2));
+            let l = level();
+            if l != last {
+                flips.push(Instant::now());
+                last = l;
+            }
+        }
+        ensure!(flips.len() >= 3, "GPIO29 toggled {} times in 2 s", flips.len());
+        let gaps: Vec<u64> = flips.windows(2).map(|w| (w[1] - w[0]).as_millis() as u64).collect();
+        ensure!(gaps.iter().all(|g| (350..=650).contains(g)), "GPIO29 toggles {:?} ms apart, not ~500", gaps);
+        Ok(format!("GPIO29 output, toggles {:?} ms apart", gaps))
+    }
+    #[cfg(feature = "qemu-virt")]
+    Ok(String::from("no ACT LED on QEMU virt"))
 }
 
 /// `Thread::cpu_time` of a thread that keeps switching in and out (and

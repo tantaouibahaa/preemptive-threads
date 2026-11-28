@@ -535,5 +535,5 @@ extern "C" fn fatal_exception(frame: &TrapFrame, kind: u64) -> ! {
         }
     }
     let _ = writeln!(w, "sp ={:#018x}", frame as *const _ as usize + TRAP_FRAME_SIZE);
-    super::semihosting::exit(3);
+    crate::kernel::fatal_stop(3)
 }

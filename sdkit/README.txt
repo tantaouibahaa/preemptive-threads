@@ -8,7 +8,7 @@ Files (all rebuilt by `make sdkit` from one commit; SHA256SUMS lists them):
   config.txt                             picks the kernel: one kernel= line
 and five kernels, booted in this order:
   uart0.img    serial + ACT LED check, no MMU, no OS            STAGE 0
-  test8.img    thread test suite (24 tests)                      STAGE 1
+  test8.img    thread test suite (25 tests)                      STAGE 1
   kernel8.img  threading demo (LED + worker lines)               STAGE 1
   ostest8.img  pt-os test suite (34 tests)                       STAGE 2
   ptos8.img    pt-os, the full OS with its shell                 STAGE 2
@@ -21,6 +21,14 @@ Every kernel except uart0.img starts with a few "[boot]" lines:
   [boot] ram 0x0-0x1c000000 (448 MiB; firmware: 0x0+0x1c000000), board rev 0x902120, firmware 0x...
   [boot] cpu1 online      (then cpu2, cpu3)
 If a board stops, the last [boot] line says how far it got. Paste them back.
+
+The green ACT LED tells you the state without a serial cable (all kernels
+except uart0.img):
+  slow blink, 1 Hz (500 ms on, 500 ms off)   the kernel is running (timer tick on core 0)
+  fast blink, 5 Hz                           kernel panic or fatal exception: read the serial output
+  steady on or off                           core 0 no longer takes interrupts (halted or hung)
+A test kernel may keep blinking slowly after printing its verdict.
+The demo (kernel8.img) blinks it at 2 Hz from a thread instead.
 
 STAGE 0 - wiring and config (uart0.img)
 ---------------------------------------
@@ -60,8 +68,8 @@ STAGE 1 - the thread library
 
 1. Edit config.txt on the card: kernel=test8.img (one kernel= line only).
    Power-cycle the Pi with screen open. Within ~2 s you should see the
-   [boot] lines, the test kernel banner and 18 "[TEST] ... ok" lines ending in:
-     ALL 24 TESTS PASSED on 4 cores
+   [boot] lines, the test kernel banner and 25 "[TEST] ... ok" lines ending in:
+     ALL 25 TESTS PASSED on 4 cores
    Copy the whole serial output and paste it back.
 
 2. Demo: change it to kernel=kernel8.img, boot again. You should see
@@ -80,11 +88,18 @@ Same card, same wiring, same screen session.
 
 2. Set  kernel=ptos8.img  and power-cycle. You should see:
      pt-os (Raspberry Pi (BCM2837), entered at EL2)
-     [pt-os] initrd: 18 files
+     [pt-os] initrd: 19 files
      welcome to pt-os: ...
      pt-os>
 
-3. Type these at the prompt (Enter after each), and paste everything back:
+3. Type these at the prompt (Enter after each), and paste everything back.
+   FIRST, hwinfo: it prints what the kernel found on this board, e.g.
+     machine:  Raspberry Pi Zero 2 W (platform: Raspberry Pi (BCM2837))
+     cpu:      MIDR 0x410fd034 (Cortex-A53 r0p4), entered at EL2, 4 cores online
+     timer:    CNTFRQ 19200000 Hz
+     ram:      0x0-0x1c000000 (448 MiB)
+     firmware: ARM memory 0x0+0x1c000000 (448 MiB), board rev 0x902120, firmware rev 0x...
+   (paste it back even if nothing else works). Then:
      ls
      ls /bin
      primes 100000 &

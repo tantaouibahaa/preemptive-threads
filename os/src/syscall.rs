@@ -33,6 +33,7 @@
 //! | 23 | `getcwd` | buf, len | length |
 //! | 24 | `stat` | path, buf ([`Stat`]) | 0 |
 //! | 25 | `ioctl` | fd, request (1 = console raw mode, 2 = bytes available, 3 = is the console), arg | request specific |
+//! | 26 | `hwinfo` | buf ([`HwInfo`]) | 0 |
 //!
 //! Blocking calls (`read`/`write` on the console and pipes, `wait`,
 //! `sleep`) return `EINTR` as soon as the process is killed.
@@ -89,6 +90,7 @@ pub mod nr {
     pub const GETCWD: u64 = 23;
     pub const STAT: u64 = 24;
     pub const IOCTL: u64 = 25;
+    pub const HWINFO: u64 = 26;
 }
 
 const MAX_ARGS: usize = 32;
@@ -130,6 +132,18 @@ pub struct ProcInfo;
 ///   4 x { u32 online, u32 reserved, u64 ticks, u64 idle_ticks, u64 context_switches }
 /// ```
 pub struct SysInfo;
+
+/// `hwinfo` result (128 bytes, little-endian): what the kernel learned at
+/// boot (the `[boot]` lines, see `preemptive_threads::boot_info`).
+///
+/// ```text
+///   u32 boot_el (exception level at entry), u32 cpus_online,
+///   u64 midr, u64 cntfrq (Hz), u64 ram_start, u64 ram_end,
+///   u32 firmware (1 = the next four are the Pi firmware's answers, 0 = none),
+///   u32 arm_base, u32 arm_size, u32 board_revision, u32 firmware_revision,
+///   u32 reserved, [u8; 32] platform, [u8; 32] machine (NUL padded)
+/// ```
+pub struct HwInfo;
 
 /// `stat` result (16 bytes): `u32 kind` (1 file, 2 directory, 3 device),
 /// `u32 reserved`, `u64 size`.
@@ -179,6 +193,7 @@ pub fn dispatch(p: &Arc<Process>, f: &TrapFrame) -> Action {
         nr::GETCWD => sys_getcwd(p, a[0], a[1] as usize),
         nr::STAT => sys_stat(p, a[0], a[1]),
         nr::IOCTL => sys_ioctl(p, a[0], a[1], a[2]),
+        nr::HWINFO => sys_hwinfo(p, a[0]),
         _ => Err(Errno::ENOSYS),
     };
     Action::Return(match r {
@@ -516,6 +531,29 @@ fn sys_sysinfo(p: &Process, buf: u64) -> Result<i64, Errno> {
         out.extend_from_slice(&c.ticks.to_le_bytes());
         out.extend_from_slice(&c.idle_ticks.to_le_bytes());
         out.extend_from_slice(&c.context_switches.to_le_bytes());
+    }
+    copy_out(p, buf, &out)?;
+    Ok(0)
+}
+
+fn sys_hwinfo(p: &Process, buf: u64) -> Result<i64, Errno> {
+    let b = preemptive_threads::boot_info();
+    let fw = b.firmware;
+    let mut out = Vec::with_capacity(128);
+    out.extend_from_slice(&(b.boot_el as u32).to_le_bytes());
+    out.extend_from_slice(&(b.cpus_online as u32).to_le_bytes());
+    for v in [b.midr, b.cntfrq, b.ram_start as u64, b.ram_end as u64] {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    let words = fw.map_or([0; 5], |f| [1, f.arm_base, f.arm_size, f.board_revision, f.firmware_revision]);
+    for w in words.into_iter().chain([0]) {
+        out.extend_from_slice(&w.to_le_bytes());
+    }
+    for name in [b.platform, b.machine] {
+        let mut field = [0u8; 32];
+        let k = name.len().min(31);
+        field[..k].copy_from_slice(&name.as_bytes()[..k]);
+        out.extend_from_slice(&field);
     }
     copy_out(p, buf, &out)?;
     Ok(0)

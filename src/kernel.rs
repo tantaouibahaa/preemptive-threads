@@ -29,6 +29,7 @@ impl Default for Config {
 }
 
 static BOOT_EL: AtomicU8 = AtomicU8::new(0);
+static BOOT_MIDR: AtomicU64 = AtomicU64::new(0);
 static STARTED: AtomicBool = AtomicBool::new(false);
 static PANICKED: AtomicBool = AtomicBool::new(false);
 static CONFIGURED_CPUS: AtomicUsize = AtomicUsize::new(1);
@@ -124,6 +125,7 @@ fn print_cpu_breadcrumb(boot_el: u8) {
         core::arch::asm!("mrs {}, midr_el1", "mrs {}, sctlr_el1", out(reg) midr, out(reg) sctlr,
                          options(nomem, nostack, preserves_flags));
     }
+    BOOT_MIDR.store(midr, Ordering::Relaxed);
     crate::println!();
     crate::println!(
         "[boot] cpu0: entered at EL{}, now EL{}, MIDR {:#x}, CNTFRQ {} Hz, SCTLR_EL1 {:#x}: mmu on",
@@ -138,6 +140,49 @@ fn print_cpu_breadcrumb(boot_el: u8) {
 /// Exception level the kernel image was entered at (3, 2 or 1).
 pub fn boot_el() -> u8 {
     BOOT_EL.load(Ordering::Relaxed)
+}
+
+/// What the kernel learned about the machine at boot (the `[boot]` lines),
+/// see [`boot_info`].
+#[derive(Debug, Clone, Copy)]
+pub struct BootInfo {
+    /// Exception level the image was entered at (3, 2 or 1).
+    pub boot_el: u8,
+    /// MIDR_EL1 of the boot core.
+    pub midr: u64,
+    /// Counter frequency in Hz (CNTFRQ_EL0).
+    pub cntfrq: u64,
+    /// Start of the RAM the kernel uses.
+    pub ram_start: usize,
+    /// End of the RAM the kernel uses (on the Pi: the firmware's answer,
+    /// capped).
+    pub ram_end: usize,
+    /// What the Pi firmware reported (`None` on QEMU `virt`, or if the
+    /// mailbox query failed).
+    pub firmware: Option<platform::FirmwareInfo>,
+    /// The board support compiled in ([`platform::NAME`]).
+    pub platform: &'static str,
+    /// The machine, as far as the board code can tell (the Pi model from
+    /// the board revision).
+    pub machine: &'static str,
+    /// Cores online now.
+    pub cpus_online: usize,
+}
+
+/// The boot facts: entry exception level, MIDR, CNTFRQ, RAM range,
+/// firmware answers, platform and machine name, cores online.
+pub fn boot_info() -> BootInfo {
+    BootInfo {
+        boot_el: boot_el(),
+        midr: BOOT_MIDR.load(Ordering::Relaxed),
+        cntfrq: arch::timer::frequency(),
+        ram_start: platform::memory_map::RAM_START,
+        ram_end: platform::ram_end(),
+        firmware: platform::firmware_info(),
+        platform: platform::NAME,
+        machine: platform::machine_name(),
+        cpus_online: PERCPU.iter().filter(|c| c.online.load(Ordering::Acquire)).count(),
+    }
 }
 
 /// Start the scheduler: bring up the secondary cores, spawn `main` as the
@@ -177,7 +222,12 @@ pub(crate) extern "C" fn irq_dispatch() {
         arch::halt();
     }
     platform::dispatch_irqs(|irq| match irq {
-        Irq::Timer => sched::on_tick(),
+        Irq::Timer => {
+            sched::on_tick();
+            if this_cpu().id == 0 {
+                platform::heartbeat();
+            }
+        }
         Irq::Reschedule => {
             let cpu = this_cpu();
             cpu.ipis.fetch_add(1, Ordering::Relaxed);
@@ -197,6 +247,19 @@ pub(crate) extern "C" fn irq_dispatch() {
 /// thread's stack; may switch threads.
 pub(crate) extern "C" fn irq_exit() {
     sched::irq_exit();
+}
+
+/// The end of a panic or a fatal exception: exit QEMU with `code` under
+/// semihosting; otherwise blink the ACT LED fast on the Pi (just halt on
+/// QEMU `virt`), forever.
+pub(crate) fn fatal_stop(code: u32) -> ! {
+    #[cfg(feature = "semihosting")]
+    arch::semihosting::exit(code);
+    #[cfg(not(feature = "semihosting"))]
+    {
+        let _ = code;
+        platform::panic_blink()
+    }
 }
 
 /// Stop the other cores after a panic.

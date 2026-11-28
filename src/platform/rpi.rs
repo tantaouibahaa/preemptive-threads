@@ -4,7 +4,7 @@ use super::mailbox::{self, FirmwareInfo, MailboxError};
 use super::{bcm2836, pl011::Pl011, Irq};
 use crate::arch;
 use crate::sync::IrqSpinLock;
-use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 /// Human-readable board name.
 pub const NAME: &str = "Raspberry Pi (BCM2837)";
@@ -14,7 +14,10 @@ pub static UART: Pl011 = Pl011::new(0x3f20_1000);
 
 const GPIO_BASE: usize = 0x3f20_0000;
 const GPFSEL1: usize = GPIO_BASE + 0x04;
+const GPFSEL2: usize = GPIO_BASE + 0x08;
 const GPFSEL3: usize = GPIO_BASE + 0x0c;
+const GPSET0: usize = GPIO_BASE + 0x1c;
+const GPCLR0: usize = GPIO_BASE + 0x28;
 const GPPUD: usize = GPIO_BASE + 0x94;
 const GPPUDCLK0: usize = GPIO_BASE + 0x98;
 const GPPUDCLK1: usize = GPIO_BASE + 0x9c;
@@ -101,6 +104,25 @@ pub fn firmware_info() -> Option<FirmwareInfo> {
     FIRMWARE.lock().and_then(|r| r.ok())
 }
 
+/// The board's model, from the firmware's board revision (new-style
+/// revision codes, bits 4-11), or [`NAME`] if it is unknown or the query
+/// failed. QEMU `raspi3b` reports a Pi 3 Model B (0xa02082).
+pub fn machine_name() -> &'static str {
+    let Some(fw) = firmware_info() else { return NAME };
+    if fw.board_revision & (1 << 23) == 0 {
+        return NAME;
+    }
+    match (fw.board_revision >> 4) & 0xff {
+        0x08 => "Raspberry Pi 3 Model B",
+        0x0a => "Raspberry Pi Compute Module 3",
+        0x0d => "Raspberry Pi 3 Model B+",
+        0x0e => "Raspberry Pi 3 Model A+",
+        0x10 => "Raspberry Pi Compute Module 3+",
+        0x12 => "Raspberry Pi Zero 2 W",
+        _ => NAME,
+    }
+}
+
 /// Print what the firmware reported and the RAM range in use (boot
 /// breadcrumbs).
 pub fn print_boot_info() {
@@ -170,11 +192,101 @@ unsafe fn set_pull(pud: u32, mask0: u32, mask1: u32) {
     }
 }
 
+/// The green ACT LED of the Pi Zero 2 W: GPIO29, active low. (Other
+/// BCM2837 boards may wire their LED differently; QEMU `raspi3b` just
+/// records the pin's level.)
+const ACT_LED: u32 = 29;
+
+/// Make GPIO29 an output (GPFSEL2 bits 27-29 = 0b001). No lock: only this
+/// pin's bits change, and it runs at boot or in the panic path with the
+/// other cores stopped.
+fn act_led_output() {
+    use core::ptr::{read_volatile, write_volatile};
+    // SAFETY: GPIO MMIO, only GPIO29's function bits are changed.
+    unsafe {
+        dsb();
+        let sel = read_volatile(GPFSEL2 as *const u32);
+        write_volatile(GPFSEL2 as *mut u32, (sel & !(7 << 27)) | (1 << 27));
+        dsb();
+    }
+}
+
+/// Turn the ACT LED on or off. GPSET0/GPCLR0 only change the pins whose
+/// bits are set, so this needs no lock and works with IRQs masked.
+pub fn set_act_led(on: bool) {
+    // Active low: on = drive the pin low.
+    let reg = if on { GPCLR0 } else { GPSET0 };
+    // SAFETY: GPIO MMIO; the write only affects GPIO29.
+    unsafe {
+        dsb();
+        core::ptr::write_volatile(reg as *mut u32, 1 << ACT_LED);
+        dsb();
+    }
+}
+
+/// Whether core 0's timer tick blinks the ACT LED (see [`set_heartbeat`]).
+static HEARTBEAT: AtomicBool = AtomicBool::new(true);
+/// Counter value of the heartbeat's next toggle, and the LED state.
+static HEARTBEAT_NEXT: AtomicU64 = AtomicU64::new(0);
+static HEARTBEAT_ON: AtomicBool = AtomicBool::new(false);
+
+/// Stop (or restart) the heartbeat, e.g. to drive the LED with
+/// [`set_act_led`] instead. On by default.
+pub fn set_heartbeat(enabled: bool) {
+    HEARTBEAT.store(enabled, Ordering::Relaxed);
+}
+
+/// Called on core 0's timer tick: toggle the ACT LED every 500 ms (a 1 Hz
+/// blink), timed on the counter so the tick rate does not matter.
+pub(crate) fn heartbeat() {
+    if !HEARTBEAT.load(Ordering::Relaxed) {
+        return;
+    }
+    let now = arch::timer::counter();
+    let due = HEARTBEAT_NEXT.load(Ordering::Relaxed);
+    if now < due {
+        return;
+    }
+    let half = arch::timer::frequency() / 2;
+    let next = if due + half > now { due + half } else { now + half };
+    HEARTBEAT_NEXT.store(next, Ordering::Relaxed);
+    let on = !HEARTBEAT_ON.load(Ordering::Relaxed);
+    HEARTBEAT_ON.store(on, Ordering::Relaxed);
+    set_act_led(on);
+}
+
+/// After a panic or a fatal exception: blink the ACT LED at 5 Hz (100 ms
+/// on, 100 ms off) forever, on this core, with every exception masked.
+/// Takes no lock and only busy-waits on the counter, so it works however
+/// the kernel died.
+// Unused with semihosting: the test kernels exit QEMU instead.
+#[cfg_attr(feature = "semihosting", allow(dead_code))]
+pub(crate) fn panic_blink() -> ! {
+    // SAFETY: masking exceptions at EL1 is always allowed.
+    unsafe { core::arch::asm!("msr daifset, #0xf", options(nomem, nostack, preserves_flags)) };
+    HEARTBEAT.store(false, Ordering::Relaxed);
+    act_led_output();
+    let freq = match arch::timer::frequency() {
+        0 => 19_200_000, // the Pi's crystal, if nobody set CNTFRQ
+        f => f,
+    };
+    let mut on = true;
+    loop {
+        set_act_led(on);
+        let end = arch::timer::counter() + freq / 10;
+        while arch::timer::counter() < end {
+            core::hint::spin_loop();
+        }
+        on = !on;
+    }
+}
+
 /// Bring up the console: GPIO14/15 to ALT0 (PL011) with a pull-up on RXD
 /// (an unconnected RX then reads idle instead of noise) and none on TXD,
 /// GPIO32/33 (where the firmware puts the PL011 for Bluetooth) to plain
 /// inputs, then 115200 8N1 assuming the firmware's 48 MHz UART clock
-/// (`init_uart_clock=48000000`: IBRD 26, FBRD 3).
+/// (`init_uart_clock=48000000`: IBRD 26, FBRD 3). GPIO29 (the ACT LED)
+/// becomes an output, LED off.
 pub fn early_init(_boot_el: u8) {
     use core::ptr::{read_volatile, write_volatile};
     // SAFETY: GPIO MMIO, only pins 14, 15, 32 and 33 are touched.
@@ -192,6 +304,9 @@ pub fn early_init(_boot_el: u8) {
         UART.init((26, 3));
         dsb();
     }
+    // The ACT LED, for the heartbeat and the panic blink.
+    act_led_output();
+    set_act_led(false);
     probe_memory();
 }
 

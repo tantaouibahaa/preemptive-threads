@@ -57,6 +57,20 @@ fn main(_args: Args) -> i32 {
     if ulib::wait(-1).0 != -errno::ECHILD {
         return 13;
     }
-    println!("syscalls ok: pid={} cpu={} slept {} us", pid, cpu, slept / 1000);
+    // hwinfo: into kernel memory, past the end of the stack, then for real.
+    if unsafe { ulib::syscall(nr::HWINFO, 0x8_0000, 0, 0) } != -errno::EFAULT {
+        return 14;
+    }
+    if unsafe { ulib::syscall(nr::HWINFO, 0x41_0000_0000 - 64, 0, 0) } != -errno::EFAULT {
+        return 15;
+    }
+    let Ok(hw) = ulib::hwinfo() else { return 16 };
+    if !(1..=3).contains(&hw.boot_el) || hw.cpus_online != 4 || hw.cntfrq == 0 || hw.midr == 0 {
+        return 17;
+    }
+    if hw.ram_end <= hw.ram_start || hw.machine.is_empty() || hw.platform.is_empty() {
+        return 18;
+    }
+    println!("syscalls ok: pid={} cpu={} slept {} us, {} at EL{}", pid, cpu, slept / 1000, hw.machine, hw.boot_el);
     0
 }

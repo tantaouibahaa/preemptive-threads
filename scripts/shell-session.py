@@ -119,7 +119,7 @@ class Session:
             self.qemu.wait()
 
 
-def run(s, demo):
+def run(s, machine, demo):
     s.expect(r"welcome to pt-os", "motd", 60)
     s.expect(re.escape(PROMPT), "first prompt", 60)
     s.mark = len(s.text())
@@ -131,6 +131,15 @@ def run(s, demo):
 
     check("pipe", "echo hi | wc", r"^\s*echo hi \| wc\n\s+1\s+1\s+3\s*\n")
     check("ls /bin", "ls /bin", r"(?s)mandel.*primes.*sh.*top")
+    # The boot facts, as the kernel gathered them on this machine.
+    el = {"virt-el2": 2, "raspi3b": 2}.get(machine, 1)
+    if machine == "raspi3b":
+        board = (r"machine:  Raspberry Pi 3 Model B \(platform: Raspberry Pi \(BCM2837\)\)\n", r"0x0-0x1c000000 \(448 MiB\)",
+                 r"ARM memory 0x0\+0x3c000000 \(960 MiB\), board rev 0xa02082, firmware rev 0x[0-9a-f]+")
+    else:
+        board = (r"machine:  QEMU virt \(platform: QEMU virt\)\n", r"0x40000000-0x60000000 \(512 MiB\)", r"none \(.*\)")
+    check("hwinfo", "hwinfo", board[0] + rf"cpu:      MIDR 0x[0-9a-f]+ \(.+\), entered at EL{el}, 4 cores online\n"
+          r"timer:    CNTFRQ [1-9][0-9]* Hz\n" rf"ram:      {board[1]}\n" rf"firmware: {board[2]}\n$")
     bg_mark = len(s.text())
     out = s.command("primes 100000 &", r"\[pid (\d+)\] started on cpu[0-3]", "background job")
     pid = re.search(r"\[pid (\d+)\] started on cpu([0-3])", out).group(1)
@@ -271,7 +280,7 @@ def main():
     s = Session(machine, kernel, time.time() + timeout)
     ok = False
     try:
-        checks = record(s) if cast else run(s, demo)
+        checks = record(s) if cast else run(s, machine, demo)
         ok = True
         if cast:
             write_cast(s, cast)

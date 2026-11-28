@@ -9,7 +9,7 @@
 //! - PL011 at 115200 8N1 from the 48 MHz clock (`init_uart_clock=48000000`);
 //! - once a second, forever:
 //!   `uart0: hello from cpu0 at EL<n>, MIDR=0x........, #<count>`
-//!   and the green ACT LED (GPIO29, active high) toggles;
+//!   and the green ACT LED (GPIO29, active low on the Zero 2 W) toggles;
 //! - every byte received is reported as `uart0: received 0x..`, which
 //!   checks the adapter's TX -> Pi RX wire.
 //!

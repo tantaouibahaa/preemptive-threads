@@ -32,9 +32,9 @@ kernel and `user/` holds the programs.
   `copy_from_user`/`copy_to_user`. A user fault kills only the process,
   with one line giving the fault, address and pc. Every frame and the ASID
   are returned on exit.
-- pt-os: 26 system calls (`svc #0`, number in x8): processes, files,
-  directories, pipes, `dup2`, `procinfo`/`sysinfo`, the foreground group
-  and console `ioctl`s.
+- pt-os: 27 system calls (`svc #0`, number in x8): processes, files,
+  directories, pipes, `dup2`, `procinfo`/`sysinfo`/`hwinfo`, the
+  foreground group and console `ioctl`s.
 - pt-os: a writable ramfs unpacked from a cpio initrd generated at build
   time, per-process fd tables, pipes with EOF and `EPIPE`, `/dev/console`
   and `/dev/null`.
@@ -56,7 +56,7 @@ kernel and `user/` holds the programs.
     32 processes over 4 cores, process and file-system limits, VFS, pipes,
     `EINTR`, the line discipline, Ctrl-C, job control, a shell session,
     three fuzzers, and resources back at their baseline.
-  - `scripts/shell-session.py`, 21 checks typed into the real serial
+  - `scripts/shell-session.py`, 22 checks typed into the real serial
     port.
   - `make test` runs the thread tests, the OS tests and the shell session
     on `virt`, `virt-el2` and `raspi3b`, locally and in CI.
@@ -78,6 +78,21 @@ kernel and `user/` holds the programs.
   bytes and toggle the ACT LED, to check wiring and `config.txt` first.
 - Boot breadcrumbs: exception level, MIDR, CNTFRQ, SCTLR, the RAM range,
   board and firmware revision, `cpuN online`.
+- `hwinfo` (system call 26, `ulib::hwinfo`, `/bin/hwinfo`): the boot
+  facts of the `[boot]` lines (exception level at entry, MIDR, CNTFRQ, RAM
+  range, the firmware's ARM memory, board and firmware revision, cores
+  online, platform and machine name, the Pi model decoded from the board
+  revision); `preemptive_threads::boot_info()` in the core crate. The
+  first command to type on a real Pi (`sdkit/README.txt`); checked by the
+  shell session on every machine and by `/test/syscalls` (`EFAULT` on bad
+  buffers).
+- ACT LED on the Pi (GPIO29, active low on the Zero 2 W): a 1 Hz
+  heartbeat from core 0's timer tick, and a 5 Hz blink after a panic or
+  fatal exception (no locks, exceptions masked, busy-wait on the counter).
+  Nothing on QEMU `virt`. `platform::set_act_led` and `set_heartbeat` let
+  an application drive it (the demo blinks it at 2 Hz from a thread).
+  Thread test `act_led_heartbeat` reads GPFSEL2 and GPLEV0 back on
+  `raspi3b`.
 - On the Pi the RAM range comes from the firmware (property mailbox,
   `GET_ARM_MEMORY`), capped at 448 MiB; the GPU's memory is unmapped.
 - `slow-uart` feature (`make test FEATURES=slow-uart`): a PL011 as slow as

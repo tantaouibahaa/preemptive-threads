@@ -40,18 +40,7 @@ const TAG_ARM_MEMORY: u32 = 0x0001_0005;
 /// How long to wait for the firmware before giving up.
 const TIMEOUT_MS: u64 = 100;
 
-/// What the firmware reported.
-#[derive(Debug, Clone, Copy)]
-pub struct FirmwareInfo {
-    /// Base of the ARM's memory (physical address).
-    pub arm_base: u32,
-    /// Size of the ARM's memory in bytes (the rest belongs to the GPU).
-    pub arm_size: u32,
-    /// Board revision code (e.g. 0x902120 for a Pi Zero 2 W).
-    pub board_revision: u32,
-    /// Firmware revision (a build timestamp).
-    pub firmware_revision: u32,
-}
+pub use super::FirmwareInfo;
 
 /// Why a mailbox query failed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

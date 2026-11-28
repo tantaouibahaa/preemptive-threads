@@ -257,3 +257,67 @@ pub fn sysinfo() -> SysInfo {
     }
     s
 }
+
+/// What the Pi firmware reported at boot (see [`HwInfo::firmware`]).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct FirmwareInfo {
+    /// Base of the ARM's memory.
+    pub arm_base: u32,
+    /// Size of the ARM's memory in bytes.
+    pub arm_size: u32,
+    /// Board revision code (0x902120 for a Pi Zero 2 W).
+    pub board_revision: u32,
+    /// Firmware revision (a build timestamp).
+    pub firmware_revision: u32,
+}
+
+/// The machine, as the kernel saw it at boot (`hwinfo`).
+#[derive(Debug, Clone, Default)]
+pub struct HwInfo {
+    /// Exception level the kernel was entered at.
+    pub boot_el: u32,
+    /// Cores online.
+    pub cpus_online: u32,
+    /// MIDR_EL1 of the boot core.
+    pub midr: u64,
+    /// Counter frequency in Hz.
+    pub cntfrq: u64,
+    /// RAM the kernel uses: start.
+    pub ram_start: u64,
+    /// RAM the kernel uses: end.
+    pub ram_end: u64,
+    /// The Pi firmware's answers (`None` on QEMU `virt`).
+    pub firmware: Option<FirmwareInfo>,
+    /// Board support compiled into the kernel.
+    pub platform: String,
+    /// The machine (on the Pi: the model, from the board revision).
+    pub machine: String,
+}
+
+/// Read the boot facts.
+pub fn hwinfo() -> Result<HwInfo, Errno> {
+    let mut b = [0u8; 128];
+    // SAFETY: 128-byte output buffer.
+    Errno::check(unsafe { sys::syscall(nr::HWINFO, b.as_mut_ptr() as u64, 0, 0) })?;
+    let name = |o: usize| {
+        let f = &b[o..o + 32];
+        let len = f.iter().position(|&c| c == 0).unwrap_or(f.len());
+        String::from_utf8_lossy(&f[..len]).into_owned()
+    };
+    Ok(HwInfo {
+        boot_el: u32_at(&b, 0),
+        cpus_online: u32_at(&b, 4),
+        midr: u64_at(&b, 8),
+        cntfrq: u64_at(&b, 16),
+        ram_start: u64_at(&b, 24),
+        ram_end: u64_at(&b, 32),
+        firmware: (u32_at(&b, 40) != 0).then(|| FirmwareInfo {
+            arm_base: u32_at(&b, 44),
+            arm_size: u32_at(&b, 48),
+            board_revision: u32_at(&b, 52),
+            firmware_revision: u32_at(&b, 56),
+        }),
+        platform: name(64),
+        machine: name(96),
+    })
+}

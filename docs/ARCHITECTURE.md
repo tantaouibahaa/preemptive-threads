@@ -161,7 +161,8 @@ the TCB.
                                               anyway is disabled and counted:
                                               stray_irqs())
       timer:  re-arm CNTP_CVAL (next tick), wake expired sleepers,
-              charge the time slice, maybe set need_resched
+              charge the time slice, maybe set need_resched;
+              on core 0 of the Pi, toggle the ACT LED every 500 ms
       resched IPI: set need_resched
       UART: drain the RX FIFO into the console's receive handler, clear RXIM/RTIM
       │
@@ -301,7 +302,7 @@ above, unchanged.
       └───────────────▲──────────────────────────────┬───────────────────┘
           eret        │                              │ svc #0, faults, IRQs
  EL1  ┌───────────────┴──────────────────────────────▼───────────────────┐
-      │ pt-os (os/): process table, ELF loader, 26 system calls, ramfs +  │
+      │ pt-os (os/): process table, ELF loader, 27 system calls, ramfs +  │
       │ initrd, fd tables, pipes, console line discipline, shell boot     │
       ├───────────────────────────────────────────────────────────────────┤
       │ preemptive-threads (src/): 4-core scheduler, sync, EL0 entry and   │
@@ -417,8 +418,9 @@ above, unchanged.
 * System calls and faults are handled by ordinary Rust code on the
   process's kernel thread with IRQs enabled, so they can block (sleep,
   wait) and be preempted.
-* A fault taken at EL1 is still fatal (register dump and halt); only EL0
-  faults kill a process. The kernel reports it with one line on the
+* A fault taken at EL1 is still fatal (register dump and halt; on the Pi
+  the ACT LED then blinks at 5 Hz, as after a panic); only EL0 faults kill
+  a process. The kernel reports it with one line on the
   console, e.g. `[pid 14] segfault (write) at 0x0 (pc 0x4000100160)`;
   the shell does not add a second one.
 
@@ -437,7 +439,7 @@ failure. The table is in `os/src/syscall.rs`:
 | 5 | `readdir(fd, buf, len)` | 14 | `dup2(old, new)` | 23 | `getcwd(buf, len)` |
 | 6 | `spawn(path, argv, attr)` | 15 | `uptime()` | 24 | `stat(path, buf)` |
 | 7 | `wait(pid, status, flags)` | 16 | `procinfo(buf, max)` | 25 | `ioctl(fd, req, arg)` |
-| 8 | `kill(pid)` | 17 | `cpu()` | | |
+| 8 | `kill(pid)` | 17 | `cpu()` | 26 | `hwinfo(buf)` |
 
 * `open` flags: read 1, write 2, create 4, truncate 8, append 16.
 * `spawn` takes a path (a bare name is looked up in `/bin`), a
@@ -455,6 +457,12 @@ failure. The table is in `os/src/syscall.rs`:
   core, mask of cores used, CPU time, mapped pages, open fds, name);
   `sysinfo` gives uptime, free frames and per-core ticks, idle ticks and
   switches. `ps` and `top` are built on them.
+* `hwinfo` fills 128 bytes with the boot facts of the `[boot]` lines: the
+  exception level at entry, MIDR, CNTFRQ, the RAM range in use, the Pi
+  firmware's ARM memory, board and firmware revision (flagged absent on
+  QEMU `virt`), the cores online, and the platform and machine names (on
+  the Pi, the model decoded from the board revision). `/bin/hwinfo` prints
+  them.
 * `ioctl`: 1 = console raw mode on/off, 2 = bytes readable without
   blocking, 3 = is this fd the console.
 
@@ -610,7 +618,9 @@ finished background jobs), `ls`, `cat`, `echo`, `wc`, `grep`, `ps`, `top`
 `hello`, `primes N` (sieve), `mandel` (an ASCII Mandelbrot set from 4
 worker processes joined through pipes; 78x32 at 150000 iterations by
 default, about 0.3 s on QEMU), `stress N` (spawn/exit loop, checks the
-free frame count comes back), `crash`, `spin`, `sleep`, `rm`, `mkdir`.
+free frame count comes back), `crash`, `spin`, `sleep`, `rm`, `mkdir`,
+`hwinfo` (the boot facts: machine, EL at entry, MIDR, CNTFRQ, RAM, the Pi
+firmware's answers, cores online).
 
 **Jobs and Ctrl-C.** Each job (one command or pipeline) gets its own
 process group, led by its first process. For a foreground job the shell
@@ -695,12 +705,13 @@ back at their baseline.
 `scripts/shell-session.py` (`make test-shell`) boots the real pt-os image
 with QEMU's serial port on a pipe and types a session into it a character
 at a time, through the PL011 receive interrupt: `echo hi | wc`, `ls /bin`,
+`hwinfo` (the machine's expected EL, RAM range and firmware answers),
 `primes 100000 &` and `wait`, `cat /etc/motd > /tmp/x` and `cat /tmp/x`,
 `>>`, `<`, a 3-stage pipeline, `crash` (exactly one fault line, with the
 address and pc; the shell survives), `;` and `&&`, `mandel`, `rm
 /bin/hello` (read-only), a background `cat &` that must not take the
 shell's input, `top -n 1` in raw mode, Ctrl-C on a running `spin`, and
-Ctrl-C during `wait` for a background `spin` (21 checks). It runs on virt, virt-el2 and raspi3b in CI.
+Ctrl-C during `wait` for a background `spin` (22 checks). It runs on virt, virt-el2 and raspi3b in CI.
 
 `scripts/shell-session.py --record=FILE.cast` types a shorter demo at human
 speed (every step still checked) and saves the serial output with its

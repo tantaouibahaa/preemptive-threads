@@ -38,6 +38,20 @@ pub use virt::*;
 /// Maximum number of cores supported.
 pub const MAX_CPUS: usize = 4;
 
+/// What the Pi firmware reported at boot (VideoCore property mailbox). Only
+/// the Pi has one: on QEMU `virt`, `firmware_info()` is always `None`.
+#[derive(Debug, Clone, Copy)]
+pub struct FirmwareInfo {
+    /// Base of the ARM's memory (physical address).
+    pub arm_base: u32,
+    /// Size of the ARM's memory in bytes (the rest belongs to the GPU).
+    pub arm_size: u32,
+    /// Board revision code (e.g. 0x902120 for a Pi Zero 2 W).
+    pub board_revision: u32,
+    /// Firmware revision (a build timestamp).
+    pub firmware_revision: u32,
+}
+
 /// An interrupt source decoded by the board's interrupt controller.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Irq {

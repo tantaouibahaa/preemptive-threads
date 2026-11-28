@@ -43,6 +43,7 @@ make run-os-virt             # pt-os on QEMU virt, 4 cores; Ctrl-A X quits QEMU
 builds the kernel and drops you at the prompt:
 
 ```text
+pt-os> hwinfo                # machine, EL at entry, MIDR, CNTFRQ, RAM, firmware, cores
 pt-os> ls /bin
 pt-os> primes 50000000 &
 [pid 3] started on cpu0
@@ -63,13 +64,13 @@ pt-os> help
 |------|------|
 | User processes | EL0 programs in per-process address spaces: private page tables, 8-bit ASIDs (no TLB flush on a switch), the kernel mapped EL1-only and never executable from EL0. A static ELF64 loader with W^X, `sbrk` heaps, guarded stacks, argv. |
 | Isolation and faults | User pointers are never dereferenced: `copy_from_user`/`copy_to_user` check the process's VMAs (no PAN on the Cortex-A53). A data abort, bad jump or undefined instruction kills only that process, with one line such as `[pid 14] segfault (write) at 0x0 (pc 0x4000100160)`. Every frame, page table and ASID goes back on exit. |
-| System calls | 26 calls through `svc #0`. Processes: `spawn` with fd mappings and process groups, `wait`, `kill`, `procinfo`, `sysinfo`. Files: `open`, `read`, `write`, `readdir`, `stat`, `mkdir`, `unlink`, `chdir`. Also `pipe`, `dup2`, `sleep`, `sbrk`, `setfg` and console `ioctl`s. |
+| System calls | 27 calls through `svc #0`. Processes: `spawn` with fd mappings and process groups, `wait`, `kill`, `procinfo`, `sysinfo`, `hwinfo` (the boot facts). Files: `open`, `read`, `write`, `readdir`, `stat`, `mkdir`, `unlink`, `chdir`. Also `pipe`, `dup2`, `sleep`, `sbrk`, `setfg` and console `ioctl`s. |
 | File system | A writable ramfs unpacked from a cpio initrd generated at build time, per-process fd tables with POSIX sharing semantics, 4 KiB pipes with EOF and `EPIPE`, `/dev/console` and `/dev/null`. |
 | Console | The PL011 receive interrupt on both boards, feeding a line discipline: echo, backspace, Ctrl-U, Ctrl-D, raw mode. Ctrl-C kills the foreground process group. |
-| Userland | `ulib` (`_start`, syscall wrappers, `println!`, a heap over `sbrk`, files) and 17 programs. `sh` has pipelines, `<` `>` `>>`, `&` jobs, `;` and `&&`, `jobs`, `wait`, `kill`, `cd`, and Ctrl-C for the foreground job or a `wait`. Also `ls`, `cat`, `echo`, `wc`, `grep`, `ps`, `top`, `primes`, `mandel`, `stress`, `crash`, `spin`, `sleep`, `rm`, `mkdir`. |
+| Userland | `ulib` (`_start`, syscall wrappers, `println!`, a heap over `sbrk`, files) and 18 programs. `sh` has pipelines, `<` `>` `>>`, `&` jobs, `;` and `&&`, `jobs`, `wait`, `kill`, `cd`, and Ctrl-C for the foreground job or a `wait`. Also `ls`, `cat`, `echo`, `wc`, `grep`, `ps`, `top`, `hwinfo`, `primes`, `mandel`, `stress`, `crash`, `spin`, `sleep`, `rm`, `mkdir`. |
 | Scheduler (core crate) | Preemption on all four cores (1 kHz tick), per-core run queues with four priority bands, round-robin or FIFO, work stealing, reschedule IPIs, CPU affinity. One context-switch path for yield, block, exit and IRQ preemption, with full FP/SIMD state. |
 | Synchronisation (core crate) | `Mutex` with priority inheritance and hand-off, `Semaphore`, `Condvar`, bounded MPMC `channel`, wait queues (also interruptible ones), `sleep` on a deadline queue, `JoinHandle::join` returning the thread's value. |
-| Hardware bring-up (core crate) | EL3/EL2 to EL1 drop, identity-mapped MMU with caches on every core, GICv2 or the BCM2836 ARM-local controller, PSCI or spin-table secondary start, PL011 at 115200 baud, crash dumps with decoded ESR. |
+| Hardware bring-up (core crate) | EL3/EL2 to EL1 drop, identity-mapped MMU with caches on every core, GICv2 or the BCM2836 ARM-local controller, PSCI or spin-table secondary start, PL011 at 115200 baud, crash dumps with decoded ESR. On the Pi, the ACT LED (GPIO29) blinks at 1 Hz from core 0's timer tick and at 5 Hz after a panic. |
 
 ## Status and tests
 
@@ -78,9 +79,9 @@ Actions runs it on every push.
 
 | Machine | thread tests (`make test-threads`) | OS tests (`make test-os`) | shell session (`make test-shell`) |
 |---------|------------------|--------------|----------------|
-| QEMU `virt`, entered at EL1 (PSCI over HVC) | 24/24 | 34/34 | 21/21 checks |
-| QEMU `virt,virtualization=on`, entered at EL2 (EL2 to EL1 drop, PSCI over SMC) | 24/24 | 34/34 | 21/21 checks |
-| QEMU `raspi3b`, flat image released through the spin-table stub at EL2, like the Pi firmware | 24/24 | 34/34 | 21/21 checks |
+| QEMU `virt`, entered at EL1 (PSCI over HVC) | 25/25 | 34/34 | 22/22 checks |
+| QEMU `virt,virtualization=on`, entered at EL2 (EL2 to EL1 drop, PSCI over SMC) | 25/25 | 34/34 | 22/22 checks |
+| QEMU `raspi3b`, flat image released through the spin-table stub at EL2, like the Pi firmware | 25/25 | 34/34 | 22/22 checks |
 | Real Raspberry Pi Zero 2 W | verified on QEMU raspi3b; real Pi Zero 2 W pending | | |
 
 - **Thread tests** (`examples/test_kernel.rs`) check SMP boot,
@@ -88,8 +89,9 @@ Actions runs it on every push.
   accuracy, priority inheritance and bands (also under preemption), FIFO
   wake-ups next to a low-priority hog on every core, semaphores, condvars,
   FP state across preemption, monotonic CPU time, SErrors unmasked, early
-  timer interrupts, saturated sleeps, and that threads are reaped without
-  leaks.
+  timer interrupts, saturated sleeps, the ACT LED heartbeat (GPIO29 read
+  back from GPFSEL2 and GPLEV0 on raspi3b), and that threads are reaped
+  without leaks.
 - **OS tests** (`os/examples/os_test.rs`) check exit codes; writes to
   kernel memory, executing kernel code and undefined instructions killing
   only the process; isolation between processes; `sbrk`; preemption of a
@@ -103,7 +105,8 @@ Actions runs it on every push.
   baseline.
 - **Shell session** (`scripts/shell-session.py`) boots the real pt-os
   image and types into its serial port one character at a time. It
-  covers pipes, `ls`, a background job and `wait`, redirects, a 3-stage
+  covers pipes, `ls`, `hwinfo` (the boot facts expected on that
+  machine), a background job and `wait`, redirects, a 3-stage
   pipeline, `crash` (exactly one fault line), `;` and `&&`, `mandel`, the
   read-only `/bin`, a background reader that must not take the shell's
   input, `top` in raw mode, Ctrl-C on a running job and Ctrl-C during
@@ -240,7 +243,11 @@ You need a Pi Zero 2 W, a micro-SD card and a 3.3 V USB-to-serial adapter
    kernel starts with a few `[boot]` lines (exception level, MIDR, counter
    frequency, SCTLR, the RAM range the firmware reports, board and
    firmware revision, `cpuN online`); with `ptos8.img` the banner says
-   `entered at EL2`, followed by the motd and the `pt-os>` prompt.
+   `entered at EL2`, followed by the motd and the `pt-os>` prompt. Type
+   `hwinfo` first: it prints the same boot facts (machine, EL at entry,
+   MIDR, CNTFRQ, RAM range, the firmware's ARM memory, board and firmware
+   revision, cores online). The ACT LED blinks at 1 Hz while the kernel
+   runs and at 5 Hz after a kernel panic.
 
 If nothing happens: check that RX and TX are not swapped, that the card is
 FAT32 with the files at its root, and that `arm_64bit=1` is set. Garbage on

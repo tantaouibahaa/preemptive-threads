@@ -48,6 +48,33 @@ pub fn ram_end() -> usize {
     memory_map::RAM_END
 }
 
+/// There is no firmware to ask on QEMU `virt`.
+pub fn firmware_info() -> Option<super::FirmwareInfo> {
+    None
+}
+
+/// The machine's name: [`NAME`].
+pub fn machine_name() -> &'static str {
+    NAME
+}
+
+/// QEMU `virt` has no ACT LED: does nothing.
+pub fn set_act_led(_on: bool) {}
+
+/// QEMU `virt` has no ACT LED: does nothing.
+pub fn set_heartbeat(_enabled: bool) {}
+
+/// No ACT LED to blink on core 0's tick.
+#[inline(always)]
+pub(crate) fn heartbeat() {}
+
+/// After a panic or a fatal exception: no LED to blink, just halt.
+// Unused with semihosting: the test kernels exit QEMU instead.
+#[cfg_attr(feature = "semihosting", allow(dead_code))]
+pub(crate) fn panic_blink() -> ! {
+    crate::arch::halt()
+}
+
 /// Print the RAM range in use (boot breadcrumbs).
 pub fn print_boot_info() {
     crate::println!("[boot] ram {:#x}-{:#x} (fixed)", memory_map::RAM_START, memory_map::RAM_END);
