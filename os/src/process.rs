@@ -250,6 +250,7 @@ pub fn resolve_program(cwd: &str, path: &str) -> Result<(String, Arc<Inode>), Er
     let abs = if path.contains('/') { vfs::normalize(cwd, path)? } else { vfs::normalize("/bin", path)? };
     let node = vfs::lookup(&abs)?;
     match node.kind() {
+        vfs::Kind::File if path.ends_with('/') => Err(Errno::ENOTDIR),
         vfs::Kind::File => Ok((abs, node)),
         vfs::Kind::Dir => Err(Errno::EISDIR),
         vfs::Kind::Device => Err(Errno::ENOEXEC),

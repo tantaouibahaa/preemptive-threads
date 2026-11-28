@@ -5,6 +5,10 @@
 //!   `readdir`, relative paths, `unlink`, error cases, `/dev/null`;
 //! - `fstest inherit`: fd inheritance across `spawn` (shared offsets),
 //!   `dup2`, and a child given only mapped fds;
+//! - `fstest limits`: read-only `/bin`, `/dev`, `/etc`; a trailing `/` on
+//!   a file; `readdir` keeping an entry it could not deliver;
+//! - `fstest full`: fill `/tmp` until `ENOSPC` (bytes, then inodes), check
+//!   the space comes back after `unlink`;
 //! - `fstest child <fd>` / `fstest isolated <fd>`: the children.
 #![no_std]
 #![no_main]
@@ -101,11 +105,111 @@ fn inherit() -> i32 {
     0
 }
 
+/// Raw `readdir` into `len` bytes at `buf`.
+fn readdir_raw(fd: i32, buf: u64, len: usize) -> i64 {
+    // SAFETY: the kernel checks the buffer; a bad one is EFAULT.
+    unsafe { ulib::syscall(ulib::nr::READDIR, fd as u64, buf, len as u64) }
+}
+
+fn limits() -> i32 {
+    // Read-only trees (devices stay writable).
+    check!(60, ulib::unlink("/bin/hello") == -errno::EROFS);
+    check!(61, File::open("/bin/new", O_WRITE | O_CREATE).err() == Some(Errno(errno::EROFS)));
+    check!(62, File::open("/etc/motd", O_WRITE).err() == Some(Errno(errno::EROFS)));
+    check!(63, File::open("/etc/motd", O_WRITE | O_APPEND).err() == Some(Errno(errno::EROFS)));
+    check!(64, ulib::mkdir("/dev/x") == -errno::EROFS && ulib::mkdir("/etc/x") == -errno::EROFS);
+    check!(65, ulib::unlink("/etc") == -errno::EROFS && ulib::unlink("/dev/null") == -errno::EROFS);
+    check!(66, File::open("/dev/null", O_WRITE).is_ok_and(|f| f.write_all(b"x").is_ok()));
+    check!(67, read_file("/etc/motd").is_some_and(|m| m.contains("pt-os")));
+    check!(68, ulib::stat("/bin/hello").is_ok());
+    // A trailing slash names a directory.
+    check!(70, File::read_only("/etc/motd/").err() == Some(Errno(errno::ENOTDIR)));
+    check!(71, ulib::stat("/etc/motd/").err() == Some(Errno(errno::ENOTDIR)));
+    check!(72, File::open("/tmp/newf/", O_WRITE | O_CREATE).err() == Some(Errno(errno::EISDIR)));
+    check!(73, ulib::stat("/tmp/newf").err() == Some(Errno(errno::ENOENT)));
+    check!(74, ulib::read_dir("/tmp/").is_ok() && ulib::stat("/etc/").is_ok());
+    check!(75, ulib::spawn_path("/bin/hello/", &["hello"], None).err() == Some(Errno(errno::ENOTDIR)));
+    check!(76, File::create("/tmp/f").is_ok() && ulib::unlink("/tmp/f/") == -errno::ENOTDIR && ulib::unlink("/tmp/f") == 0);
+    // readdir: an entry that does not fit, or cannot be copied out, is
+    // returned again by the next call.
+    check!(80, ulib::mkdir("/tmp/rd") == 0);
+    check!(81, File::create("/tmp/rd/a").is_ok() && File::create("/tmp/rd/b").is_ok());
+    let Ok(d) = File::read_only("/tmp/rd") else { return 82 };
+    let mut buf = [0u8; 64];
+    check!(83, readdir_raw(d.fd(), buf.as_mut_ptr() as u64, 1) == -errno::EINVAL);
+    check!(84, readdir_raw(d.fd(), 0x10, buf.len()) == -errno::EFAULT);
+    check!(85, readdir_raw(d.fd(), buf.as_mut_ptr() as u64, buf.len()) == 2 && &buf[1..2] == b"a");
+    check!(86, readdir_raw(d.fd(), buf.as_mut_ptr() as u64, buf.len()) == 2 && &buf[1..2] == b"b");
+    check!(87, readdir_raw(d.fd(), buf.as_mut_ptr() as u64, buf.len()) == 0);
+    drop(d);
+    check!(88, ulib::unlink("/tmp/rd/a") == 0 && ulib::unlink("/tmp/rd/b") == 0 && ulib::unlink("/tmp/rd") == 0);
+    println!("fstest limits ok: EROFS in /bin /dev /etc, ENOTDIR/EISDIR for a trailing slash, readdir keeps undelivered entries");
+    0
+}
+
+/// Write 1 MiB files into /tmp until `ENOSPC`. Returns how many were
+/// complete, or the failed check.
+fn fill(chunk: &[u8]) -> Result<usize, i32> {
+    let mut n = 0;
+    loop {
+        let path = format!("/tmp/fill{}", n);
+        let Ok(f) = File::create(&path) else { return Err(90) };
+        match f.write_all(chunk) {
+            Ok(()) => n += 1,
+            Err(e) if e == Errno(errno::ENOSPC) => return Ok(n),
+            Err(_) => return Err(91),
+        }
+        if n > 64 {
+            return Err(92); // more than the whole heap: no limit
+        }
+    }
+}
+
+fn full() -> i32 {
+    let chunk = vec![0x5au8; 1 << 20];
+    let first = match fill(&chunk) {
+        Ok(n) => n,
+        Err(c) => return c,
+    };
+    check!(93, first >= 8);
+    // The file system still works, and unlinking gives the space back.
+    check!(94, read_file("/etc/motd").is_some());
+    for i in 0..=first {
+        check!(95, ulib::unlink(&format!("/tmp/fill{}", i)) == 0);
+    }
+    let again = match fill(&chunk) {
+        Ok(n) => n,
+        Err(c) => return c,
+    };
+    check!(96, again == first);
+    for i in 0..=again {
+        check!(97, ulib::unlink(&format!("/tmp/fill{}", i)) == 0);
+    }
+    // Inodes run out too.
+    let mut files = 0;
+    let err = loop {
+        match File::create(&format!("/tmp/i{}", files)) {
+            Ok(_) => files += 1,
+            Err(e) => break e,
+        }
+        check!(98, files <= 4096);
+    };
+    check!(99, err == Errno(errno::ENOSPC) && files >= 1000);
+    for i in 0..files {
+        check!(100, ulib::unlink(&format!("/tmp/i{}", i)) == 0);
+    }
+    check!(101, File::create("/tmp/after").is_ok() && ulib::unlink("/tmp/after") == 0);
+    println!("fstest full ok: ENOSPC after {} MiB (twice), {} more files until ENOSPC, all reclaimed", first, files);
+    0
+}
+
 fn main(args: Args) -> i32 {
     let fd = args.get(2).and_then(ulib::parse_u64).unwrap_or(3);
     match args.str(1) {
         Some("vfs") => vfs(),
         Some("inherit") => inherit(),
+        Some("limits") => limits(),
+        Some("full") => full(),
         Some("child") => {
             // fds 0-2 came along too.
             check!(40, ulib::write(1, b"") == 0 && ulib::write(2, b"") == 0);

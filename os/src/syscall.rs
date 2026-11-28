@@ -36,6 +36,12 @@
 //!
 //! Blocking calls (`read`/`write` on the console and pipes, `wait`,
 //! `sleep`) return `EINTR` as soon as the process is killed.
+//!
+//! Paths: a trailing `/` (or a final `.` or `..`) names a directory, so it
+//! gives `ENOTDIR` on anything else. `/bin`, `/dev` and `/etc` are
+//! read-only for processes ([`vfs::READ_ONLY`]): creating, writing,
+//! truncating, removing or making directories there gives `EROFS`
+//! (devices can still be written).
 
 use crate::console;
 use crate::errno::Errno;
@@ -159,8 +165,8 @@ pub fn dispatch(p: &Arc<Process>, f: &TrapFrame) -> Action {
             Ok(0)
         }
         nr::SYSINFO => sys_sysinfo(p, a[0]),
-        nr::UNLINK => path_arg(p, a[0]).and_then(|path| vfs::unlink(&path)).map(|_| 0),
-        nr::MKDIR => path_arg(p, a[0]).and_then(|path| vfs::mkdir(&path)).map(|_| 0),
+        nr::UNLINK => writable_path_arg(p, a[0]).and_then(|path| vfs::unlink(&path)).map(|_| 0),
+        nr::MKDIR => writable_path_arg(p, a[0]).and_then(|path| vfs::mkdir(&path)).map(|_| 0),
         nr::CHDIR => sys_chdir(p, a[0]),
         nr::GETCWD => sys_getcwd(p, a[0], a[1] as usize),
         nr::STAT => sys_stat(p, a[0], a[1]),
@@ -189,11 +195,37 @@ fn read_cstr(p: &Process, va: u64, max: usize) -> Result<Vec<u8>, Errno> {
     p.mm.lock().as_ref().ok_or(Errno::EFAULT)?.read_cstr(va, max)
 }
 
-/// Read a path argument and make it absolute.
-fn path_arg(p: &Process, va: u64) -> Result<String, Errno> {
+/// Read a path argument and make it absolute. Also returns whether it can
+/// only name a directory (it ends in `/`, `.` or `..`); if it names
+/// something else, that is `ENOTDIR`.
+fn path_arg_dir(p: &Process, va: u64) -> Result<(String, bool), Errno> {
     let raw = read_cstr(p, va, vfs::PATH_MAX)?;
     let s = core::str::from_utf8(&raw).map_err(|_| Errno::EINVAL)?;
-    vfs::normalize(&p.cwd.lock(), s)
+    let last = s.rsplit('/').next().unwrap_or("");
+    let dir_only = s.ends_with('/') || last == "." || last == "..";
+    let abs = vfs::normalize(&p.cwd.lock(), s)?;
+    if dir_only {
+        if let Ok(n) = vfs::lookup(&abs) {
+            if n.kind() != vfs::Kind::Dir {
+                return Err(Errno::ENOTDIR);
+            }
+        }
+    }
+    Ok((abs, dir_only))
+}
+
+/// [`path_arg_dir`] without the flag.
+fn path_arg(p: &Process, va: u64) -> Result<String, Errno> {
+    path_arg_dir(p, va).map(|(abs, _)| abs)
+}
+
+/// A path the caller wants to create or remove: not in a read-only tree.
+fn writable_path_arg(p: &Process, va: u64) -> Result<String, Errno> {
+    let abs = path_arg(p, va)?;
+    if vfs::is_read_only(&abs) {
+        return Err(Errno::EROFS);
+    }
+    Ok(abs)
 }
 
 fn fd_arg(fd: u64) -> Result<usize, Errno> {
@@ -232,7 +264,17 @@ fn sys_read(p: &Process, fd: u64, buf: u64, len: usize) -> Result<i64, Errno> {
 }
 
 fn sys_open(p: &Process, path: u64, flags: u32) -> Result<i64, Errno> {
-    let path = path_arg(p, path)?;
+    use vfs::flags::{APPEND, CREATE, TRUNC, WRITE};
+    let (path, dir_only) = path_arg_dir(p, path)?;
+    let node = vfs::lookup(&path);
+    let modifies = flags & (WRITE | APPEND | CREATE | TRUNC) != 0;
+    if dir_only && modifies && node.is_err() {
+        return Err(Errno::EISDIR); // "new/" cannot be a new file
+    }
+    let device = node.as_ref().is_ok_and(|n| n.kind() == vfs::Kind::Device);
+    if modifies && !device && vfs::is_read_only(&path) {
+        return Err(Errno::EROFS);
+    }
     let f = vfs::open(&path, flags)?;
     p.files.lock().insert(f).map(|fd| fd as i64)
 }
@@ -354,7 +396,7 @@ fn sys_sleep(ns: u64) -> Result<i64, Errno> {
 
 fn sys_pipe(p: &Process, fds: u64) -> Result<i64, Errno> {
     check(p, fds, 8, true)?;
-    let (r, w) = vfs::pipe();
+    let (r, w) = vfs::pipe()?;
     let (rfd, wfd) = {
         let mut t = p.files.lock();
         let rfd = t.insert(r)?;

@@ -49,6 +49,8 @@ pub struct OsStats {
     pub asids_free: usize,
     /// Entries in the process table (running and zombie).
     pub processes: usize,
+    /// File-system usage (file bytes, inodes, pipes).
+    pub fs: vfs::FsStats,
 }
 
 /// Snapshot of the resource counters.
@@ -59,5 +61,6 @@ pub fn stats() -> OsStats {
         frames_total: f.total,
         asids_free: preemptive_threads::arch::mmu::asids_free(),
         processes: process::count(),
+        fs: vfs::fs_stats(),
     }
 }

@@ -22,6 +22,12 @@
 //! and `..` are resolved lexically. Directory entries are kept sorted.
 //! Inode contents are guarded by blocking mutexes, so every operation here
 //! must run in thread context (never in an interrupt handler).
+//!
+//! Limits, so user programs cannot exhaust the kernel heap: file contents
+//! may use at most [`RAMFS_BYTES`] of heap in all (counted by allocated
+//! capacity), there are at most [`MAX_INODES`] nodes and [`MAX_PIPES`]
+//! pipes. Running into one gives `ENOSPC` (`ENFILE` for pipes), and the
+//! space comes back when the last reference to a node goes away.
 
 use crate::console;
 use crate::errno::Errno;
@@ -29,6 +35,7 @@ use alloc::collections::{BTreeMap, VecDeque};
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicUsize, Ordering};
 use preemptive_threads::sync::{IrqSpinLock, Mutex, WaitQueue};
 
 /// Longest path accepted.
@@ -37,6 +44,140 @@ pub const PATH_MAX: usize = 256;
 pub const NAME_MAX: usize = 64;
 /// Bytes a pipe buffers before writers block.
 pub const PIPE_CAPACITY: usize = 4096;
+/// Heap the contents of all files together may use (24 MiB of the 64 MiB
+/// kernel heap).
+pub const RAMFS_BYTES: usize = 24 * 1024 * 1024;
+/// Most nodes (files, directories, devices) in the tree at once.
+pub const MAX_INODES: usize = 2048;
+/// Most pipes at once (each buffers up to [`PIPE_CAPACITY`] bytes).
+pub const MAX_PIPES: usize = 256;
+
+static BYTES: AtomicUsize = AtomicUsize::new(0);
+static INODES: AtomicUsize = AtomicUsize::new(0);
+static PIPES: AtomicUsize = AtomicUsize::new(0);
+
+/// Take `n` from a counter with limit `max`; `false` if that would exceed it.
+fn charge(c: &AtomicUsize, n: usize, max: usize) -> bool {
+    let mut cur = c.load(Ordering::Acquire);
+    loop {
+        let Some(new) = cur.checked_add(n).filter(|&t| t <= max) else { return false };
+        match c.compare_exchange_weak(cur, new, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => return true,
+            Err(v) => cur = v,
+        }
+    }
+}
+
+fn uncharge(c: &AtomicUsize, n: usize) {
+    c.fetch_sub(n, Ordering::AcqRel);
+}
+
+/// File-system usage, to check that everything comes back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FsStats {
+    /// Heap bytes held by file contents.
+    pub bytes: usize,
+    /// Nodes in the tree (and unlinked ones still open).
+    pub inodes: usize,
+    /// Live pipes.
+    pub pipes: usize,
+}
+
+/// Current usage.
+pub fn fs_stats() -> FsStats {
+    FsStats {
+        bytes: BYTES.load(Ordering::Acquire),
+        inodes: INODES.load(Ordering::Acquire),
+        pipes: PIPES.load(Ordering::Acquire),
+    }
+}
+
+/// The contents of a regular file: a byte vector whose capacity is charged
+/// against [`RAMFS_BYTES`].
+pub struct Data(Vec<u8>);
+
+impl Data {
+    const fn new() -> Self {
+        Data(Vec::new())
+    }
+
+    /// Grow to `len` bytes (zero filled), or fail with `ENOSPC` (`EFBIG`
+    /// past [`MAX_FILE`]) without changing anything.
+    fn grow_to(&mut self, len: usize) -> Result<(), Errno> {
+        if len > MAX_FILE {
+            return Err(Errno::EFBIG);
+        }
+        let v = &mut self.0;
+        if len <= v.len() {
+            return Ok(());
+        }
+        let cap = v.capacity();
+        if len > cap {
+            // Amortised doubling while the budget allows, else exactly.
+            let roomy = len.max(cap.saturating_mul(2)).min(MAX_FILE);
+            let target = if charge(&BYTES, roomy - cap, RAMFS_BYTES) {
+                roomy
+            } else if charge(&BYTES, len - cap, RAMFS_BYTES) {
+                len
+            } else {
+                return Err(Errno::ENOSPC);
+            };
+            if v.try_reserve_exact(target - v.len()).is_err() {
+                uncharge(&BYTES, target - cap);
+                return Err(Errno::ENOSPC);
+            }
+            // The allocator may round up: charge what we really hold.
+            let extra = v.capacity().saturating_sub(target);
+            BYTES.fetch_add(extra, Ordering::AcqRel);
+        }
+        v.resize(len, 0);
+        Ok(())
+    }
+
+    /// Drop the contents and give their memory back.
+    fn clear(&mut self) {
+        let cap = self.0.capacity();
+        self.0 = Vec::new();
+        uncharge(&BYTES, cap);
+    }
+
+    /// Replace the contents with `data`.
+    fn set(&mut self, data: &[u8]) -> Result<(), Errno> {
+        self.clear();
+        self.grow_to(data.len())?;
+        self.0.copy_from_slice(data);
+        Ok(())
+    }
+}
+
+impl core::ops::Deref for Data {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl core::ops::DerefMut for Data {
+    fn deref_mut(&mut self) -> &mut [u8] {
+        &mut self.0
+    }
+}
+
+impl Drop for Data {
+    fn drop(&mut self) {
+        uncharge(&BYTES, self.0.capacity());
+    }
+}
+
+/// Directories under which user programs may not create, write or remove
+/// anything (`EROFS`): the programs, the devices and the configuration
+/// come from the kernel. Devices in them can still be opened for writing.
+pub const READ_ONLY: [&str; 3] = ["/bin", "/dev", "/etc"];
+
+/// Whether `abs` (normalized) is in a read-only tree.
+pub fn is_read_only(abs: &str) -> bool {
+    READ_ONLY.iter().any(|d| abs == *d || abs.strip_prefix(d).is_some_and(|r| r.starts_with('/')))
+}
 
 /// `open` flags.
 pub mod flags {
@@ -64,7 +205,7 @@ pub enum Device {
 /// A node in the tree.
 pub enum Inode {
     /// A regular file.
-    File(Mutex<Vec<u8>>),
+    File(Mutex<Data>),
     /// A directory: name -> node.
     Dir(Mutex<BTreeMap<String, Arc<Inode>>>),
     /// A device.
@@ -84,8 +225,23 @@ pub enum Kind {
 }
 
 impl Inode {
-    fn new_dir() -> Arc<Inode> {
-        Arc::new(Inode::Dir(Mutex::new(BTreeMap::new())))
+    /// A new node, counted against [`MAX_INODES`].
+    fn new(i: Inode) -> Result<Arc<Inode>, Errno> {
+        // `i` is dropped (and uncounted) if this fails, so count it first.
+        INODES.fetch_add(1, Ordering::AcqRel);
+        if INODES.load(Ordering::Acquire) > MAX_INODES {
+            drop(i);
+            return Err(Errno::ENOSPC);
+        }
+        Ok(Arc::new(i))
+    }
+
+    fn new_dir() -> Result<Arc<Inode>, Errno> {
+        Inode::new(Inode::Dir(Mutex::new(BTreeMap::new())))
+    }
+
+    fn new_file() -> Result<Arc<Inode>, Errno> {
+        Inode::new(Inode::File(Mutex::new(Data::new())))
     }
 
     /// Kind of the node.
@@ -123,6 +279,12 @@ impl Inode {
     }
 }
 
+impl Drop for Inode {
+    fn drop(&mut self) {
+        uncharge(&INODES, 1);
+    }
+}
+
 static ROOT: IrqSpinLock<Option<Arc<Inode>>> = IrqSpinLock::new(None);
 
 /// The root directory (created on first use, with `/dev`).
@@ -131,12 +293,12 @@ pub fn root() -> Arc<Inode> {
     if let Some(root) = r.as_ref() {
         return root.clone();
     }
-    let root = Inode::new_dir();
-    let dev = Inode::new_dir();
+    let root = Inode::new_dir().expect("root inode");
+    let dev = Inode::new_dir().expect("/dev inode");
     if let (Inode::Dir(rd), Inode::Dir(dd)) = (&*root, &*dev) {
         let mut d = dd.lock();
-        d.insert(String::from("console"), Arc::new(Inode::Device(Device::Console)));
-        d.insert(String::from("null"), Arc::new(Inode::Device(Device::Null)));
+        d.insert(String::from("console"), Inode::new(Inode::Device(Device::Console)).expect("console inode"));
+        d.insert(String::from("null"), Inode::new(Inode::Device(Device::Null)).expect("null inode"));
         rd.lock().insert(String::from("dev"), dev.clone());
     }
     *r = Some(root.clone());
@@ -211,7 +373,7 @@ pub fn mkdir(abs: &str) -> Result<Arc<Inode>, Errno> {
     if e.contains_key(name) {
         return Err(Errno::EEXIST);
     }
-    let d = Inode::new_dir();
+    let d = Inode::new_dir()?;
     e.insert(String::from(name), d.clone());
     Ok(d)
 }
@@ -222,7 +384,14 @@ pub fn mkdir_all(abs: &str) -> Result<Arc<Inode>, Errno> {
     for c in abs.split('/').filter(|c| !c.is_empty()) {
         let next = {
             let mut e = node.entries()?.lock();
-            e.entry(String::from(c)).or_insert_with(Inode::new_dir).clone()
+            match e.get(c) {
+                Some(n) => n.clone(),
+                None => {
+                    let d = Inode::new_dir()?;
+                    e.insert(String::from(c), d.clone());
+                    d
+                }
+            }
         };
         node = next;
     }
@@ -236,16 +405,15 @@ pub fn write_file(abs: &str, data: &[u8]) -> Result<(), Errno> {
     let mut e = dir.entries()?.lock();
     match e.get(name) {
         Some(n) => match &**n {
-            Inode::File(d) => {
-                let mut d = d.lock();
-                d.clear();
-                d.extend_from_slice(data);
-                Ok(())
-            }
+            Inode::File(d) => d.lock().set(data),
             _ => Err(Errno::EISDIR),
         },
         None => {
-            e.insert(String::from(name), Arc::new(Inode::File(Mutex::new(data.to_vec()))));
+            let f = Inode::new_file()?;
+            if let Inode::File(d) = &*f {
+                d.lock().set(data)?;
+            }
+            e.insert(String::from(name), f);
             Ok(())
         }
     }
@@ -283,7 +451,14 @@ pub fn open(abs: &str, fl: u32) -> Result<Arc<File>, Errno> {
         Err(Errno::ENOENT) if fl & flags::CREATE != 0 => {
             let (dir, name) = parent_of(abs)?;
             let mut e = dir.entries()?.lock();
-            e.entry(String::from(name)).or_insert_with(|| Arc::new(Inode::File(Mutex::new(Vec::new())))).clone()
+            match e.get(name) {
+                Some(n) => n.clone(),
+                None => {
+                    let f = Inode::new_file()?;
+                    e.insert(String::from(name), f.clone());
+                    f
+                }
+            }
         }
         Err(e) => return Err(e),
     };
@@ -390,14 +565,9 @@ impl File {
                     if self.append {
                         *pos = d.len() as u64;
                     }
-                    let start = *pos as usize;
+                    let start = usize::try_from(*pos).map_err(|_| Errno::EFBIG)?;
                     let end = start.checked_add(data.len()).ok_or(Errno::EFBIG)?;
-                    if end > MAX_FILE {
-                        return Err(Errno::EFBIG);
-                    }
-                    if d.len() < end {
-                        d.resize(end, 0);
-                    }
+                    d.grow_to(end)?;
                     d[start..end].copy_from_slice(data);
                     *pos = end as u64;
                     Ok(data.len())
@@ -491,14 +661,24 @@ pub struct Pipe {
     writable: WaitQueue,
 }
 
-/// Create a pipe: `(read end, write end)`.
-pub fn pipe() -> (Arc<File>, Arc<File>) {
+/// Create a pipe: `(read end, write end)`. `ENFILE` once [`MAX_PIPES`]
+/// exist.
+pub fn pipe() -> Result<(Arc<File>, Arc<File>), Errno> {
+    if !charge(&PIPES, 1, MAX_PIPES) {
+        return Err(Errno::ENFILE);
+    }
     let p = Arc::new(Pipe {
         state: IrqSpinLock::new(PipeState { buf: VecDeque::with_capacity(PIPE_CAPACITY), readers: 1, writers: 1 }),
         readable: WaitQueue::new(),
         writable: WaitQueue::new(),
     });
-    (File::new(FileKind::PipeRead(p.clone()), true, false), File::new(FileKind::PipeWrite(p), false, true))
+    Ok((File::new(FileKind::PipeRead(p.clone()), true, false), File::new(FileKind::PipeWrite(p), false, true)))
+}
+
+impl Drop for Pipe {
+    fn drop(&mut self) {
+        uncharge(&PIPES, 1);
+    }
 }
 
 impl Pipe {

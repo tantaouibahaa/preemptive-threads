@@ -77,8 +77,10 @@ fn main() {
         ("elf_rejected", elf_rejected),
         ("asid_exhaustion", asid_exhaustion),
         ("vfs_files_and_dirs", vfs_files_and_dirs),
+        ("fs_limits", fs_limits),
         ("fd_inheritance", fd_inheritance),
         ("pipe_eof_and_epipe", pipe_eof_and_epipe),
+        ("pipe_limit", pipe_limit),
         ("read_interrupted_by_kill", read_interrupted_by_kill),
         ("procinfo", procinfo),
         ("console_line_discipline", console_line_discipline),
@@ -389,6 +391,19 @@ fn asid_exhaustion() -> TestResult {
     Ok(format!("{} live processes, then EAGAIN; killed and reaped all in {} ms; ASIDs reusable", pids.len(), reaped.as_millis()))
 }
 
+/// The ramfs, the inode table and the pipes are bounded; filling them gives
+/// ENOSPC / ENFILE and everything comes back.
+fn fs_limits() -> TestResult {
+    let (_, status, out) = run("fstest", &["limits"])?;
+    ensure!(status == 0, "fstest limits failed check {} (output {:?})", status, out);
+    let before = vfs::fs_stats();
+    let (_, status, out2) = run("fstest", &["full"])?;
+    ensure!(status == 0, "fstest full failed check {} (output {:?})", status, out2);
+    let after = vfs::fs_stats();
+    ensure!(after == before, "file system usage {:?} -> {:?}", before, after);
+    Ok(format!("{}; {}", out.trim_end(), out2.trim_end()))
+}
+
 fn vfs_files_and_dirs() -> TestResult {
     let (_, status, out) = run("fstest", &["vfs"])?;
     ensure!(status == 0, "fstest vfs failed check {} (output {:?})", status, out);
@@ -409,6 +424,22 @@ fn pipe_eof_and_epipe() -> TestResult {
     let (_, status, out) = run("pipetest", &[])?;
     ensure!(status == 0, "pipetest failed check {} (output {:?})", status, out);
     Ok(String::from(out.lines().last().unwrap_or("").trim_end()))
+}
+
+fn pipe_limit() -> TestResult {
+    let mut pipes = Vec::new();
+    let err = loop {
+        match vfs::pipe() {
+            Ok(p) => pipes.push(p),
+            Err(e) => break e,
+        }
+        ensure!(pipes.len() <= vfs::MAX_PIPES, "more than {} pipes", vfs::MAX_PIPES);
+    };
+    let n = pipes.len();
+    drop(pipes);
+    ensure!(err == Errno::ENFILE, "pipe #{} failed with {:?}", n + 1, err);
+    ensure!(vfs::pipe().is_ok(), "no pipe after freeing them all");
+    Ok(format!("{} pipes, then ENFILE; reusable", n))
 }
 
 /// Wait until process `pid` is blocked (in the kernel).
@@ -441,7 +472,7 @@ fn kill_blocked(pid: Pid, what: &str) -> Result<u64, String> {
 
 fn read_interrupted_by_kill() -> TestResult {
     // A kernel thread blocked in a pipe read gets EINTR when interrupted.
-    let (r, w) = vfs::pipe();
+    let (r, w) = vfs::pipe().map_err(|e| format!("{:?}", e))?;
     let reader = Builder::new()
         .name("pipe-reader")
         .spawn(move || {
@@ -461,13 +492,13 @@ fn read_interrupted_by_kill() -> TestResult {
     // die at once when killed.
     let console_cat = spawn_with("cat", &[], SpawnOptions { files: Some(FdTable::console()), ..Default::default() })?;
     let t_console = kill_blocked(console_cat, "cat on the console")?;
-    let (r2, w2) = vfs::pipe();
+    let (r2, w2) = vfs::pipe().map_err(|e| format!("{:?}", e))?;
     let mut fds = FdTable::new();
     fds.set(0, r2).map_err(|e| format!("{:?}", e))?;
     fds.set(1, File::console()).map_err(|e| format!("{:?}", e))?;
     let pipe_cat = spawn_with("cat", &[], SpawnOptions { files: Some(fds), ..Default::default() })?;
     let t_pipe = kill_blocked(pipe_cat, "cat on a pipe")?;
-    let (r3, w3) = vfs::pipe();
+    let (r3, w3) = vfs::pipe().map_err(|e| format!("{:?}", e))?;
     let mut fds = FdTable::new();
     fds.set(1, w3).map_err(|e| format!("{:?}", e))?;
     let blocker = spawn_with("pipetest", &["block"], SpawnOptions { files: Some(fds), ..Default::default() })?;
