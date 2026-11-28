@@ -10,7 +10,9 @@
 # Every image is checked for
 #   - semihosting calls (`hlt #0xf000`, 0xD45E0000): they trap on hardware;
 #   - Crypto-extension instructions (AES, SHA, SM3/4, ...): the BCM2837
-#     does not implement them.
+#     does not implement them;
+#   - a load or store directly followed by a 64-bit multiply-accumulate
+#     (Cortex-A53 erratum 835769, see scripts/a53-835769-check.py).
 # The user programs packed into pt-os's initrd are checked the same way.
 #
 # Firmware comes from raspberrypi/firmware tag $FW_TAG, checked against the
@@ -55,6 +57,8 @@ check() {
   bad=$("$OBJDUMP" -d --no-show-raw-insn "$elf" |
     grep -E $'\t(aese|aesd|aesmc|aesimc|sha1[chmp]|sha1su[01]|sha256h2?|sha256su[01]|sha512[a-z0-9]*|sm3[a-z0-9]*|sm4[a-z0-9]*|eor3|bcax|rax1|xar|hlt)\t|\tpmull2?\t.*\\.1q' || true)
   [ -z "$bad" ] || fail "$elf contains forbidden instructions:"$'\n'"$bad"
+  bad=$(python3 -I "$here/scripts/a53-835769-check.py" "$OBJDUMP" "$elf") ||
+    fail "$elf: load/store followed by a multiply-accumulate (Cortex-A53 erratum 835769):"$'\n'"$bad"
   if [ -n "$img" ]; then
     python3 -I -c '
 import struct, sys

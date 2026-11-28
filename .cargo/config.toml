@@ -9,9 +9,15 @@ target = "aarch64-unknown-none"
 # cortex-a53 implies the optional Crypto extension (+aes, +sha2), which
 # the BCM2837 does not implement: an AES or SHA instruction would be
 # UNDEFINED on the Pi. `make sdkit` checks that no image contains one.
+#
+# The Pi Zero 2 W's Cortex-A53 is r0p4, affected by erratum 835769: a
+# 64-bit multiply-accumulate right after a load or store can compute a
+# wrong result. LLVM's workaround (the fix-cortex-a53-835769 target
+# feature) puts a nop between such pairs; `make sdkit` checks that no image
+# has one left.
 [target.aarch64-unknown-none]
 rustflags = [
     "-C", "target-cpu=cortex-a53",
-    "-C", "target-feature=-aes,-sha2",
+    "-C", "target-feature=-aes,-sha2,+fix-cortex-a53-835769",
     "-C", "link-arg=-nostdlib",
 ]
