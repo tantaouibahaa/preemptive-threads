@@ -52,6 +52,35 @@ fn watchdog(names: Vec<&'static str>) {
             let name = names.get(CURRENT_TEST.load(Ordering::Acquire)).copied().unwrap_or("?");
             println!("[TEST] {} ... FAILED: no progress after {:?}", name, TEST_DEADLINE);
             pt::sched::dump_state();
+            // Every process, with what it is doing (255: user code).
+            for q in process::list() {
+                println!(
+                    "[proc] pid {} {:?} parent {} pgid {} state {} syscall {} cpu {} cpu_time {:?}",
+                    q.pid(),
+                    q.name(),
+                    q.parent(),
+                    q.pgid(),
+                    q.state() as char,
+                    q.syscall(),
+                    q.cpu(),
+                    q.cpu_time()
+                );
+            }
+            // Twice, 100 ms apart: a core whose counters stand still is stuck.
+            for _ in 0..2 {
+                let s = pt::stats();
+                for (i, c) in s.cpus.iter().enumerate() {
+                    println!(
+                        "[sched] cpu{}: ticks={} idle_ticks={} switches={} preemptions={} steals={} ipis={}",
+                        i, c.ticks, c.idle_ticks, c.context_switches, c.preemptions, c.steals, c.ipis
+                    );
+                }
+                for q in process::list() {
+                    println!("[proc] pid {} cpu_time {:?}", q.pid(), q.cpu_time());
+                }
+                thread::sleep(Duration::from_millis(100));
+            }
+            pt::sched::dump_state();
             pt::arch::semihosting::exit(2);
         }
     }
