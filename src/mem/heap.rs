@@ -5,12 +5,24 @@
 //!
 //! The crate installs it as the `#[global_allocator]`, so `alloc`
 //! collections and `Box`/`Arc` work in kernels built on this crate.
+//!
+//! With the `poison-heap` feature (a debug mode) every allocation is
+//! filled with 0xA5 and every freed block with 0x5A, so code that reads
+//! memory it never wrote, or after freeing it, sees garbage instead of
+//! whatever happened to be there (often zeroes, under QEMU).
 
 use crate::sync::spin::IrqSpinLock;
 use core::alloc::{GlobalAlloc, Layout};
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicUsize, Ordering};
 use linked_list_allocator::Heap;
+
+/// Fill byte of new allocations (feature `poison-heap`).
+#[cfg(feature = "poison-heap")]
+const ALLOC_POISON: u8 = 0xA5;
+/// Fill byte of freed blocks (feature `poison-heap`).
+#[cfg(feature = "poison-heap")]
+const FREE_POISON: u8 = 0x5A;
 
 struct KernelHeap {
     heap: IrqSpinLock<Heap>,
@@ -40,6 +52,11 @@ unsafe impl GlobalAlloc for KernelHeap {
         match self.heap.lock().allocate_first_fit(layout) {
             Ok(p) => {
                 self.allocs.fetch_add(1, Ordering::Relaxed);
+                #[cfg(feature = "poison-heap")]
+                // SAFETY: the block was just allocated with this size.
+                unsafe {
+                    core::ptr::write_bytes(p.as_ptr(), ALLOC_POISON, layout.size())
+                };
                 p.as_ptr()
             }
             Err(()) => core::ptr::null_mut(),
@@ -48,6 +65,11 @@ unsafe impl GlobalAlloc for KernelHeap {
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
         self.frees.fetch_add(1, Ordering::Relaxed);
+        #[cfg(feature = "poison-heap")]
+        // SAFETY: the caller owned the block until now.
+        unsafe {
+            core::ptr::write_bytes(ptr, FREE_POISON, layout.size())
+        };
         // SAFETY: `ptr` came from `alloc` with the same layout.
         unsafe { self.heap.lock().deallocate(NonNull::new_unchecked(ptr), layout) };
     }

@@ -36,8 +36,17 @@ gicv3 = []
 # QEMU virt only: use the EL1 virtual timer (CNTV, PPI 27) instead of the
 # physical one; the timer HVF gives a guest.
 timer-virt = []
-# Both of the above: what `make ... ACCEL=hvf` builds.
+# Both of the above, and a PSCI power-off instead of semihosting: what
+# `make test-hvf` builds.
 hvf = ["gicv3", "timer-virt"]
+# Debug: fill new heap blocks with 0xA5 and freed ones with 0x5A.
+poison-heap = []
+# Debug: paint every stack and report high-water marks
+# (`sched::print_stack_report`).
+stack-paint = []
+# Debug: boot with garbage in the system registers the kernel must write
+# and in all RAM it must not trust (see `arch::garbage`).
+garbage-reset = []
 
 [profile.dev]
 panic = "abort"

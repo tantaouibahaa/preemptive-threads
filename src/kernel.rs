@@ -43,10 +43,29 @@ pub fn stray_irqs() -> u64 {
 /// Primary-core Rust entry, called from `_start` with the exception level
 /// the image was entered at.
 pub(crate) extern "C" fn boot_primary(boot_el: u64) -> ! {
+    #[cfg(feature = "stack-paint")]
+    paint_boot_stacks(0);
     BOOT_EL.store(boot_el as u8, Ordering::Relaxed);
     percpu::init_this_cpu(0);
     platform::early_init(boot_el as u8);
     print_cpu_breadcrumb(boot_el as u8);
+    #[cfg(feature = "garbage-reset")]
+    {
+        // Proof the stub ran: the last heap word still holds the RAM
+        // pattern, and CONTEXTIDR_EL1 (which nothing else writes) garbage.
+        let (_, heap_end) = boot::heap_region();
+        // SAFETY: inside the heap region, not handed out yet.
+        let word = unsafe { core::ptr::read_volatile((heap_end - 8) as *const u64) };
+        let ctx: u64;
+        // SAFETY: reading CONTEXTIDR_EL1 has no side effects.
+        unsafe { core::arch::asm!("mrs {}, contextidr_el1", out(reg) ctx, options(nomem, nostack, preserves_flags)) };
+        crate::println!(
+            "[boot] garbage-reset seed {:#018x}: last heap word {:#018x}, CONTEXTIDR_EL1 {:#x}",
+            arch::garbage::seed(),
+            word,
+            ctx
+        );
+    }
     crate::mem::heap::init();
     crate::mem::frame::init();
     platform::print_boot_info();
@@ -65,6 +84,8 @@ pub(crate) extern "C" fn boot_primary(boot_el: u64) -> ! {
 /// Secondary-core Rust entry, called from `__pt_secondary_entry`.
 pub(crate) extern "C" fn boot_secondary(cpu: u64) -> ! {
     let cpu = cpu as usize;
+    #[cfg(feature = "stack-paint")]
+    paint_boot_stacks(cpu);
     percpu::init_this_cpu(cpu);
     crate::println!("[boot] cpu{} online", cpu);
     platform::irq_init_cpu(cpu);
@@ -72,6 +93,26 @@ pub(crate) extern "C" fn boot_secondary(cpu: u64) -> ! {
     PERCPU[cpu].online.store(true, Ordering::Release);
     sched::start_tick();
     sched::idle_loop()
+}
+
+/// Paint this core's IRQ stack, and its boot stack below the current
+/// frame (feature `stack-paint`, see [`crate::mem::stack::paint`]).
+#[cfg(feature = "stack-paint")]
+#[inline(never)]
+fn paint_boot_stacks(cpu: usize) {
+    use crate::mem::stack::paint;
+    let sp: usize;
+    // SAFETY: reading SP has no side effects.
+    unsafe { core::arch::asm!("mov {}, sp", out(reg) sp, options(nomem, nostack, preserves_flags)) };
+    let (bottom, _) = boot::boot_stack(cpu);
+    let irq_top = percpu::irq_stack_top(&PERCPU[cpu]);
+    // SAFETY: below SP the boot stack is unused, and IRQs are masked, so
+    // nothing uses this core's IRQ stack yet. 1 KiB is left for the frames
+    // of this function and what it calls.
+    unsafe {
+        paint::fill(bottom, (sp - 1024) & !7);
+        paint::fill(irq_top - percpu::IRQ_STACK_SIZE, irq_top);
+    }
 }
 
 /// First boot breadcrumb, right after the console is up: if a board stops

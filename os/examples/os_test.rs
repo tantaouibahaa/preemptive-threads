@@ -127,6 +127,8 @@ fn main() {
         o.frames_total,
         o.asids_free
     );
+    #[cfg(feature = "stack-paint")]
+    pt::sched::print_stack_report();
     // Disarm the progress watchdog: without semihosting (real hardware) the
     // exit below only halts this core and the watchdog would keep running.
     TEST_STARTED.store(0, Ordering::Release);

@@ -681,6 +681,8 @@ fn finish_switch(prev: usize) {
 fn reap(t: Arc<Tcb>) {
     // SAFETY: the thread is dead and no longer on any core.
     if let Some(stack) = unsafe { (*t.stack.get()).take() } {
+        #[cfg(feature = "stack-paint")]
+        record_stack_use(&t, &stack);
         STACKS.release(stack);
     }
     LIVE_THREADS.fetch_sub(1, Ordering::Relaxed);
@@ -959,4 +961,99 @@ pub fn dump_state() {
 /// Bitmask of cores a thread has run on.
 pub(crate) fn cpus_ran(t: &Tcb) -> u8 {
     t.cpus_ran.load(Ordering::Relaxed)
+}
+
+// ---------------------------------------------------------------------------
+// Stack high-water marks (feature `stack-paint`)
+// ---------------------------------------------------------------------------
+
+/// How deep one stack (or the deepest of a kind) has been used.
+#[cfg(feature = "stack-paint")]
+#[derive(Debug, Clone)]
+pub struct StackUse {
+    /// Which stack: `irq cpu0`, `boot/idle cpu0`, `thread "name"`,
+    /// `process "pid7"`.
+    pub what: String,
+    /// High-water mark in bytes.
+    pub used: usize,
+    /// Size of the stack in bytes.
+    pub size: usize,
+}
+
+/// Deepest reaped thread stack ([0]) and process kernel stack ([1]).
+#[cfg(feature = "stack-paint")]
+static DEEPEST: crate::sync::spin::IrqSpinLock<[(usize, usize, Option<String>); 2]> =
+    crate::sync::spin::IrqSpinLock::new([(0, 0, None), (0, 0, None)]);
+
+/// pt-os names the thread of process `n` `pid<n>`: its stack is that
+/// process's kernel stack.
+#[cfg(feature = "stack-paint")]
+fn stack_kind(t: &Tcb) -> usize {
+    usize::from(t.name.as_deref().is_some_and(|n| n.starts_with("pid")))
+}
+
+#[cfg(feature = "stack-paint")]
+fn record_stack_use(t: &Tcb, stack: &crate::mem::Stack) {
+    let used = crate::mem::stack::paint::used(stack.bottom(), stack.top());
+    let mut d = DEEPEST.lock();
+    let k = stack_kind(t);
+    if used > d[k].0 {
+        d[k] = (used, stack.size(), t.name.clone());
+    }
+}
+
+/// High-water marks of every IRQ and boot (idle) stack, and of the deepest
+/// thread stack and process kernel stack, live or reaped.
+#[cfg(feature = "stack-paint")]
+pub fn stack_report() -> alloc::vec::Vec<StackUse> {
+    use crate::mem::stack::paint;
+    use alloc::format;
+    let mut v = alloc::vec::Vec::new();
+    for c in PERCPU.iter().filter(|c| c.online.load(Ordering::Acquire)) {
+        let top = percpu::irq_stack_top(c);
+        v.push(StackUse {
+            what: format!("irq cpu{}", c.id),
+            used: paint::used(top - percpu::IRQ_STACK_SIZE, top),
+            size: percpu::IRQ_STACK_SIZE,
+        });
+        let (bottom, top) = arch::boot::boot_stack(c.id);
+        v.push(StackUse { what: format!("boot/idle cpu{}", c.id), used: paint::used(bottom, top), size: top - bottom });
+    }
+    let mut deepest = DEEPEST.lock().clone();
+    if let Some(reg) = REGISTRY.try_lock() {
+        for t in reg.iter().filter_map(|w| w.upgrade()) {
+            // SAFETY: only the stack's address range is read; a live
+            // thread's stack stays allocated while we hold the TCB.
+            if let Some(st) = unsafe { &*t.stack.get() } {
+                let used = paint::used(st.bottom(), st.top());
+                let k = stack_kind(&t);
+                if used > deepest[k].0 {
+                    deepest[k] = (used, st.size(), t.name.clone());
+                }
+            }
+        }
+    }
+    for (k, (used, size, name)) in deepest.into_iter().enumerate() {
+        if size != 0 {
+            let kind = if k == 0 { "thread" } else { "process" };
+            v.push(StackUse { what: format!("{} {:?} (deepest)", kind, name.unwrap_or_default()), used, size });
+        }
+    }
+    v
+}
+
+/// Print [`stack_report`], one `[stack]` line per stack, flagging any
+/// that has used more than half of its size.
+#[cfg(feature = "stack-paint")]
+pub fn print_stack_report() {
+    for s in stack_report() {
+        crate::println!(
+            "[stack] {}: {} of {} bytes ({}%){}",
+            s.what,
+            s.used,
+            s.size,
+            s.used * 100 / s.size.max(1),
+            if s.used * 2 > s.size { " OVER HALF" } else { "" }
+        );
+    }
 }

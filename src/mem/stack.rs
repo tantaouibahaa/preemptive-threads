@@ -4,6 +4,12 @@
 //! that spawning and reaping threads in a loop does not churn the
 //! allocator. Each stack carries a canary word at its lowest address that
 //! the scheduler checks on every switch-out to detect overflow.
+//!
+//! With the `stack-paint` feature (a debug mode) every stack is filled
+//! with a pattern when it is handed out, and so are the boot (idle) and
+//! IRQ stacks at boot. `sched::stack_report` then measures how
+//! deep each one has ever been used (the lowest word that no longer holds
+//! the pattern): the high-water mark.
 
 use crate::sync::spin::IrqSpinLock;
 use alloc::alloc::{alloc, dealloc, Layout};
@@ -105,6 +111,11 @@ impl StackPool {
                 Stack { base, size }
             }
         };
+        #[cfg(feature = "stack-paint")]
+        // SAFETY: the stack is ours and not in use yet.
+        unsafe {
+            paint::fill(stack.bottom(), stack.top())
+        };
         stack.write_canary();
         self.in_use.fetch_add(1, Ordering::Relaxed);
         Some(stack)
@@ -136,5 +147,39 @@ impl StackPool {
 impl Default for StackPool {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// Stack painting (feature `stack-paint`).
+#[cfg(feature = "stack-paint")]
+pub mod paint {
+    /// What an unused stack word holds.
+    pub const PATTERN: u64 = 0x57ac_9a17_57ac_9a17;
+
+    /// Fill `bottom..top` (8-byte aligned) with [`PATTERN`].
+    ///
+    /// # Safety
+    ///
+    /// The range must be memory nobody uses right now.
+    pub unsafe fn fill(bottom: usize, top: usize) {
+        let mut a = bottom;
+        while a < top {
+            // SAFETY: the caller owns the range.
+            unsafe { core::ptr::write_volatile(a as *mut u64, PATTERN) };
+            a += 8;
+        }
+    }
+
+    /// Bytes of `bottom..top` that have been used: from the lowest word
+    /// that no longer holds [`PATTERN`] to the top. The bottom word (the
+    /// canary of a thread stack) is not counted.
+    pub fn used(bottom: usize, top: usize) -> usize {
+        let mut a = bottom + 8;
+        // SAFETY: reading a stack (possibly in use by another core) word
+        // by word; a racy read only makes the answer a little stale.
+        while a < top && unsafe { core::ptr::read_volatile(a as *const u64) } == PATTERN {
+            a += 8;
+        }
+        top - a
     }
 }

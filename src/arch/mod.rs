@@ -7,6 +7,8 @@
 
 pub mod boot;
 pub mod context;
+#[cfg(feature = "garbage-reset")]
+pub mod garbage;
 pub mod mmu;
 pub mod semihosting;
 pub mod timer;

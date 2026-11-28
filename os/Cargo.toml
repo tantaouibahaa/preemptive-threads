@@ -22,6 +22,9 @@ slow-uart = ["preemptive-threads/slow-uart"]
 gicv3 = ["preemptive-threads/gicv3"]
 timer-virt = ["preemptive-threads/timer-virt"]
 hvf = ["preemptive-threads/hvf"]
+poison-heap = ["preemptive-threads/poison-heap"]
+stack-paint = ["preemptive-threads/stack-paint"]
+garbage-reset = ["preemptive-threads/garbage-reset"]
 
 [lib]
 name = "pt_os"

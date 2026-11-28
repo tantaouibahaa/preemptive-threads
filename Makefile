@@ -49,6 +49,13 @@ OS_PASS      := ALL [0-9]+ OS TESTS PASSED on 4 cores
 FEATURES     ?=
 comma        := ,
 XF           := $(if $(FEATURES),$(comma)$(FEATURES))
+# CHECKS=1: release builds (kernels and user programs) with overflow checks
+# and debug assertions on. Debug modes for FEATURES: garbage-reset,
+# poison-heap, stack-paint (see docs/ARCHITECTURE.md, "Testing").
+ifeq ($(CHECKS),1)
+export CARGO_PROFILE_RELEASE_OVERFLOW_CHECKS := true
+export CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS := true
+endif
 
 .PHONY: test-hvf test-threads-hvf test-os-hvf test-shell-hvf build/test-hvf.elf build/os-test-hvf.elf build/pt-os-hvf.elf
 .PHONY: all build user test test-threads test-os test-virt test-virt-el2 test-raspi3b \
@@ -261,11 +268,15 @@ demo-gif: build/pt-os-virt.elf
 
 # --- lint / docs ----------------------------------------------------------
 
+DEBUG_FEATURES := garbage-reset,poison-heap,stack-paint
+
 clippy: user
-	$(CARGO) clippy -j$(JOBS) --release --target-dir $(RPI_DIR) --examples --features semihosting,slow-uart -- -D warnings
+	$(CARGO) clippy -j$(JOBS) --release --target-dir $(RPI_DIR) --examples --features semihosting,slow-uart,$(DEBUG_FEATURES) -- -D warnings
 	$(CARGO) clippy -j$(JOBS) --release --target-dir $(VIRT_DIR) --examples --features qemu-virt,semihosting -- -D warnings
-	$(CARGO) clippy -j$(JOBS) --release --target-dir $(RPI_DIR) -p pt-os --bins --examples --features semihosting,slow-uart -- -D warnings
+	$(CARGO) clippy -j$(JOBS) --release --target-dir $(HVF_DIR) --examples --features qemu-virt,semihosting,hvf,$(DEBUG_FEATURES) -- -D warnings
+	$(CARGO) clippy -j$(JOBS) --release --target-dir $(RPI_DIR) -p pt-os --bins --examples --features semihosting,slow-uart,$(DEBUG_FEATURES) -- -D warnings
 	$(CARGO) clippy -j$(JOBS) --release --target-dir $(VIRT_DIR) -p pt-os --bins --examples --features qemu-virt,semihosting -- -D warnings
+	$(CARGO) clippy -j$(JOBS) --release --target-dir $(HVF_DIR) -p pt-os --bins --examples --features qemu-virt,semihosting,hvf,$(DEBUG_FEATURES) -- -D warnings
 	$(CARGO) clippy -j$(JOBS) --release --target-dir $(USER_DIR) -p ulib -- -D warnings
 	$(CARGO) clippy -j$(JOBS) --release --target-dir $(USER_DIR) -p pt-userland -p pt-user-tests --bins -- -D warnings
 

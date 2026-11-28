@@ -46,6 +46,10 @@ _start:
     // Keep what the firmware passed in x0 (the Pi's device tree).
     adrp    x9, __pt_boot_dtb
     str     x0, [x9, :lo12:__pt_boot_dtb]
+.if {garbage}
+    bl      __pt_garbage_regs
+    bl      __pt_garbage_ram
+.endif
     mrs     x20, CurrentEL
     lsr     x20, x20, #2
     bl      __pt_el_to_el1
@@ -80,6 +84,9 @@ _start:
 
 .global __pt_secondary_entry
 __pt_secondary_entry:
+.if {garbage}
+    bl      __pt_garbage_regs
+.endif
     mrs     x19, mpidr_el1
     and     x19, x19, #0xff
     bl      __pt_el_to_el1
@@ -215,6 +222,7 @@ __pt_boot_dtb:
     sctlr_off = const super::mmu::SCTLR_MMU_OFF,
     sctlr_el2 = const SCTLR_EL2_OFF,
     gicv3 = const cfg!(feature = "gicv3") as u8,
+    garbage = const cfg!(feature = "garbage-reset") as u8,
 );
 
 /// SCTLR_EL2 while the boot code runs at EL2: the ARMv8.0 RES1 bits only
