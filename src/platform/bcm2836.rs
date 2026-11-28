@@ -36,7 +36,9 @@ use core::ptr::{read_volatile, write_volatile};
 const BASE: usize = 0x4000_0000;
 const GPU_INT_ROUTING: usize = BASE + 0x0c;
 const PMU_ROUTING_CLR: usize = BASE + 0x14;
-const AXI_IRQ: usize = BASE + 0x2c;
+/// AXI outstanding interrupt (QA7 0x30; 0x2C is the read-only AXI
+/// outstanding counters).
+const AXI_IRQ: usize = BASE + 0x30;
 const LOCAL_TIMER_CTL: usize = BASE + 0x34;
 const LOCAL_TIMER_CLR: usize = BASE + 0x38;
 const IC_BASE: usize = 0x3f00_b200;
