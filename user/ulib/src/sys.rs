@@ -232,7 +232,8 @@ pub fn kill(pid: i64) -> i64 {
 }
 
 /// Make process group `pgid` the console's foreground job (Ctrl-C kills
-/// it); 0 = none.
+/// it); 0 = none. Returns the previous foreground group, or `-EPERM` if
+/// the caller may not (see the kernel's job-control rules).
 pub fn setfg(pgid: u32) -> i64 {
     // SAFETY: no pointers.
     unsafe { syscall(nr::SETFG, pgid as u64, 0, 0) }

@@ -527,6 +527,13 @@ impl File {
     /// Read up to `buf.len()` bytes. Blocks (interruptibly) on the console
     /// and pipes; 0 means end of file.
     pub fn read(&self, buf: &mut [u8]) -> Result<usize, Errno> {
+        self.read_as(buf, None)
+    }
+
+    /// [`read`](Self::read) on behalf of a process in group `pgid` (`None`:
+    /// the kernel). The console makes a group that is not the foreground
+    /// wait for its turn (see [`console`]).
+    pub fn read_as(&self, buf: &mut [u8], pgid: Option<crate::process::Pid>) -> Result<usize, Errno> {
         if !self.readable {
             return Err(Errno::EBADF);
         }
@@ -544,7 +551,7 @@ impl File {
                 Inode::Dir(_) => Err(Errno::EISDIR),
                 Inode::Device(_) => Err(Errno::EINVAL),
             },
-            FileKind::Console => console::read(buf),
+            FileKind::Console => console::read(buf, pgid),
             FileKind::Null => Ok(0),
             FileKind::PipeRead(p) => p.read(buf),
             FileKind::PipeWrite(_) | FileKind::Capture(_) => Err(Errno::EBADF),

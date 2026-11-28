@@ -25,7 +25,7 @@
 //! | 15 | `uptime` | | nanoseconds since boot |
 //! | 16 | `procinfo` | buf ([`ProcInfo`] array), max entries | number of processes |
 //! | 17 | `cpu` | | core the caller runs on |
-//! | 18 | `setfg` | process group (0 = none) | 0 |
+//! | 18 | `setfg` | process group (0 = none) | previous foreground group |
 //! | 19 | `sysinfo` | buf ([`SysInfo`]) | 0 |
 //! | 20 | `unlink` | path | 0 |
 //! | 21 | `mkdir` | path | 0 |
@@ -42,6 +42,13 @@
 //! read-only for processes ([`vfs::READ_ONLY`]): creating, writing,
 //! truncating, removing or making directories there gives `EROFS`
 //! (devices can still be written).
+//!
+//! Job control (see [`crate::console`]): `setfg` may be called by the
+//! console's session leader (any group of its session, or 0), by the
+//! foreground group, or by whoever set the current foreground (to take it
+//! back). Others get `EPERM`; a non-leader can only pick its own group or
+//! one led by its own child. A `spawn` process group must be 0 (new), the
+//! caller's own, or a group of the caller's session.
 
 use crate::console;
 use crate::errno::Errno;
@@ -160,10 +167,7 @@ pub fn dispatch(p: &Arc<Process>, f: &TrapFrame) -> Action {
         nr::UPTIME => Ok(preemptive_threads::time::uptime().as_nanos() as i64),
         nr::PROCINFO => sys_procinfo(p, a[0], a[1] as usize),
         nr::CPU => Ok(thread::current_cpu() as i64),
-        nr::SETFG => {
-            console::set_foreground(a[0] as u32);
-            Ok(0)
-        }
+        nr::SETFG => sys_setfg(p, a[0]),
         nr::SYSINFO => sys_sysinfo(p, a[0]),
         nr::UNLINK => writable_path_arg(p, a[0]).and_then(|path| vfs::unlink(&path)).map(|_| 0),
         nr::MKDIR => writable_path_arg(p, a[0]).and_then(|path| vfs::mkdir(&path)).map(|_| 0),
@@ -258,7 +262,7 @@ fn sys_read(p: &Process, fd: u64, buf: u64, len: usize) -> Result<i64, Errno> {
     let file = p.fd(fd_arg(fd)?)?;
     check(p, buf, len, true)?;
     let mut chunk = vec![0u8; len.min(CHUNK)];
-    let n = file.read(&mut chunk)?;
+    let n = file.read_as(&mut chunk, Some(p.pgid()))?;
     copy_out(p, buf, &chunk[..n])?;
     Ok(n as i64)
 }
@@ -342,6 +346,9 @@ fn sys_spawn(p: &Process, path: u64, argv: u64, attr: u64) -> Result<i64, Errno>
             }
         }
         if flags & 2 != 0 {
+            if group != 0 && group != p.pgid() && !process::group_in_session(group, p.sid()) {
+                return Err(Errno::EPERM);
+            }
             pgid = Some(group);
         }
     }
@@ -387,6 +394,35 @@ fn sys_kill(p: &Process, pid: u64) -> Result<i64, Errno> {
         return Err(Errno::ESRCH);
     }
     process::kill(pid).map(|_| 0)
+}
+
+/// `setfg`: see the module docs for who may set what.
+fn sys_setfg(p: &Process, pgid: u64) -> Result<i64, Errno> {
+    let pgid = u32::try_from(pgid).map_err(|_| Errno::EINVAL)?;
+    let leader = console::session();
+    if leader == 0 || p.sid() != leader {
+        return Err(Errno::EPERM); // not the console's session
+    }
+    let is_leader = p.pid() == leader;
+    let fg = console::foreground();
+    let may = is_leader || (fg != 0 && p.pgid() == fg) || console::foreground_setter() == p.pid();
+    if !may {
+        return Err(Errno::EPERM);
+    }
+    let target_ok = if pgid == 0 {
+        is_leader
+    } else if pgid == p.pgid() {
+        true
+    } else if is_leader {
+        process::group_in_session(pgid, p.sid())
+    } else {
+        // A group led by one of our own children (a job we started).
+        process::find(pgid).is_some_and(|q| q.parent() == p.pid() && q.pgid() == pgid && q.sid() == p.sid())
+    };
+    if !target_ok {
+        return Err(Errno::EPERM);
+    }
+    Ok(console::set_foreground_by(pgid, p.pid()) as i64)
 }
 
 fn sys_sleep(ns: u64) -> Result<i64, Errno> {
@@ -511,10 +547,8 @@ fn sys_ioctl(p: &Process, fd: u64, req: u64, arg: u64) -> Result<i64, Errno> {
     let file = p.fd(fd_arg(fd)?)?;
     match req {
         1 => match file.kind() {
-            FileKind::Console => {
-                console::set_raw(arg != 0);
-                Ok(0)
-            }
+            // Only the foreground group: others wait for their turn.
+            FileKind::Console => console::set_raw_as(arg != 0, p.pgid()).map(|_| 0),
             _ => Err(Errno::ENOTTY),
         },
         2 => file.available().map(|n| n as i64),

@@ -21,6 +21,18 @@
 //! The IRQ handler only queues bytes; everything else (echo, which takes
 //! the console lock, and killing processes, which takes kernel locks and
 //! may free memory) runs on the console thread.
+//!
+//! # Sessions and the foreground group
+//!
+//! The shell the kernel starts on the console is its *session leader*
+//! ([`set_session`]); its children are in its session. While a session
+//! owns the console, only the *foreground* group may read from it or
+//! switch raw mode: the group set with `setfg`, or the leader's own group
+//! when none is set. Anyone else blocks (interruptibly) until it becomes
+//! the foreground, like a Unix job stopped by SIGTTIN/SIGTTOU, so a job
+//! that starts reading before its shell has made it the foreground just
+//! waits a moment instead of failing. With no session (kernel tests), the
+//! console is open to everyone.
 
 use crate::errno::Errno;
 use crate::process::{self, Pid};
@@ -67,6 +79,10 @@ static INPUT: IrqSpinLock<Input> =
 static READABLE: WaitQueue = WaitQueue::new();
 /// Foreground process group (0 = none): what Ctrl-C kills.
 static FOREGROUND: AtomicU32 = AtomicU32::new(0);
+/// Who set the foreground group (0 = the kernel): may set it back.
+static FG_SETTER: AtomicU32 = AtomicU32::new(0);
+/// Session leader that owns the console (0 = none).
+static SESSION: AtomicU32 = AtomicU32::new(0);
 static STARTED: AtomicBool = AtomicBool::new(false);
 /// Everything written to the console by processes and echo (tests).
 static CAPTURE: IrqSpinLock<Option<Vec<u8>>> = IrqSpinLock::new(None);
@@ -205,17 +221,38 @@ fn interrupt_foreground() {
     }
 }
 
-/// Read console input (see the module docs). Returns 0 at end of file.
-pub fn read(buf: &mut [u8]) -> Result<usize, Errno> {
+/// Whether process group `pgid` may read the console and switch its mode
+/// now (see the module docs).
+pub fn may_use(pgid: Pid) -> bool {
+    let leader = SESSION.load(Ordering::Acquire);
+    if leader == 0 {
+        return true;
+    }
+    let fg = FOREGROUND.load(Ordering::Acquire);
+    pgid == if fg != 0 { fg } else { leader }
+}
+
+/// Block (interruptibly) until `reader` (a process group; `None` = the
+/// kernel) may use the console and `ready()` holds.
+fn wait_turn(reader: Option<Pid>, mut ready: impl FnMut() -> bool) -> Result<(), Errno> {
+    READABLE
+        .wait_until_interruptible(|| reader.is_none_or(may_use) && ready())
+        .map_err(|_| Errno::EINTR)
+}
+
+/// Read console input (see the module docs) on behalf of process group
+/// `reader` (`None`: the kernel, never held back). Returns 0 at end of
+/// file.
+pub fn read(buf: &mut [u8], reader: Option<Pid>) -> Result<usize, Errno> {
     if buf.is_empty() {
         return Ok(0);
     }
     let mut inp = loop {
-        READABLE.wait_until_interruptible(|| !INPUT.lock().queue.is_empty()).map_err(|_| Errno::EINTR)?;
+        wait_turn(reader, || !INPUT.lock().queue.is_empty())?;
         let inp = INPUT.lock();
         // Several readers are woken at once: one of them may have taken
-        // the input since the check.
-        if !inp.queue.is_empty() {
+        // the input (or the foreground moved on) since the check.
+        if !inp.queue.is_empty() && reader.is_none_or(may_use) {
             break inp;
         }
     };
@@ -262,12 +299,56 @@ pub fn set_raw(raw: bool) {
     inp.line.clear();
 }
 
-/// Make process group `pgid` the foreground job (0 = none; this also puts
-/// the console back into canonical mode, in case the job left it raw).
-pub fn set_foreground(pgid: Pid) {
-    FOREGROUND.store(pgid, Ordering::Release);
-    if pgid == 0 {
+/// [`set_raw`] for process group `pgid`: waits (interruptibly) until it is
+/// the foreground.
+pub fn set_raw_as(raw: bool, pgid: Pid) -> Result<(), Errno> {
+    wait_turn(Some(pgid), || true)?;
+    set_raw(raw);
+    Ok(())
+}
+
+/// Make process group `pgid` the foreground job (0 = none). Any change of
+/// the foreground puts the console back into canonical mode, in case the
+/// previous job left it raw. Returns the previous foreground group.
+pub fn set_foreground(pgid: Pid) -> Pid {
+    set_foreground_by(pgid, 0)
+}
+
+/// [`set_foreground`], recording that process `setter` did it (it may set
+/// the foreground back later, see `syscall::sys_setfg`).
+pub fn set_foreground_by(pgid: Pid, setter: Pid) -> Pid {
+    let prev = FOREGROUND.swap(pgid, Ordering::AcqRel);
+    FG_SETTER.store(setter, Ordering::Release);
+    if prev != pgid || pgid == 0 {
         set_raw(false);
+    }
+    // Readers waiting for their turn re-check.
+    READABLE.wake_all();
+    prev
+}
+
+/// The process that last set the foreground group (0 = the kernel).
+pub fn foreground_setter() -> Pid {
+    FG_SETTER.load(Ordering::Acquire)
+}
+
+/// Make process `leader` the session leader that owns the console (0 =
+/// none).
+pub fn set_session(leader: Pid) {
+    SESSION.store(leader, Ordering::Release);
+    READABLE.wake_all();
+}
+
+/// The session leader that owns the console (0 = none).
+pub fn session() -> Pid {
+    SESSION.load(Ordering::Acquire)
+}
+
+/// Process `pid` exited: if it led the console's session, the console is
+/// nobody's any more (and has no foreground group).
+pub fn session_ended(pid: Pid) {
+    if SESSION.compare_exchange(pid, 0, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+        set_foreground(0);
     }
 }
 

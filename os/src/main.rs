@@ -29,7 +29,9 @@ fn main() {
         console::write(&motd);
     }
     loop {
-        let opts = SpawnOptions { files: Some(FdTable::console()), ..Default::default() };
+        // The shell leads the console's session: it decides which of its
+        // jobs is the foreground.
+        let opts = SpawnOptions { files: Some(FdTable::console()), console_session: true, ..Default::default() };
         match pt_os::spawn(Image::Named("/bin/sh"), &[b"sh"], opts) {
             Ok(pid) => {
                 let (_, status) = process::wait(Some(pid)).expect("wait for sh");

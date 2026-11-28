@@ -96,6 +96,8 @@ pub struct Process {
     pid: Pid,
     parent: AtomicU32,
     pgid: AtomicU32,
+    /// Session: the pid of the kernel-spawned process it descends from.
+    sid: Pid,
     name: String,
     pub(crate) mm: Mutex<Option<Mm>>,
     pub(crate) files: Mutex<FdTable>,
@@ -124,6 +126,11 @@ impl Process {
     /// Process group (what Ctrl-C kills as a unit).
     pub fn pgid(&self) -> Pid {
         self.pgid.load(Ordering::Acquire)
+    }
+
+    /// Session (see [`crate::console`]).
+    pub fn sid(&self) -> Pid {
+        self.sid
     }
 
     /// Program name.
@@ -205,6 +212,12 @@ pub fn count() -> usize {
     TABLE.lock().len()
 }
 
+/// Whether process group `pgid` has a process (running or not yet waited
+/// for) in session `sid`.
+pub fn group_in_session(pgid: Pid, sid: Pid) -> bool {
+    TABLE.lock().values().any(|q| q.pgid() == pgid && q.sid == sid)
+}
+
 /// Look up a live or zombie process.
 pub fn find(pid: Pid) -> Option<Arc<Process>> {
     TABLE.lock().get(&pid).cloned()
@@ -242,6 +255,9 @@ pub struct SpawnOptions {
     pub pgid: Option<Pid>,
     /// Working directory (default `/`).
     pub cwd: Option<String>,
+    /// Make the new process the session leader that owns the console (the
+    /// shell the kernel starts). Only for kernel-spawned processes.
+    pub console_session: bool,
 }
 
 /// Find the program for `path`: a bare name is looked up in `/bin`,
@@ -293,6 +309,7 @@ pub fn spawn(image: Image<'_>, argv: &[&[u8]], opts: SpawnOptions) -> Result<Pid
         pid,
         parent: AtomicU32::new(opts.parent),
         pgid: AtomicU32::new(pgid),
+        sid: find(opts.parent).map_or(pid, |q| q.sid),
         name,
         mm: Mutex::new(Some(mm)),
         files: Mutex::new(files),
@@ -304,6 +321,9 @@ pub fn spawn(image: Image<'_>, argv: &[&[u8]], opts: SpawnOptions) -> Result<Pid
         fault: IrqSpinLock::new(None),
     });
     TABLE.lock().insert(pid, p.clone());
+    if opts.console_session {
+        crate::console::set_session(pid);
+    }
     let mut frame = TrapFrame::zeroed();
     frame.elr = entry;
     frame.sp_el0 = sp;
@@ -393,6 +413,7 @@ fn exit_process(p: &Arc<Process>, status: i32) {
             }
         }
         *p.status.lock() = Some(status);
+        crate::console::session_ended(p.pid);
         // Detached zombies have nobody left to wait for them.
         let gone: Vec<Pid> =
             t.values().filter(|c| c.detached.load(Ordering::Acquire) && c.status().is_some()).map(|c| c.pid).collect();

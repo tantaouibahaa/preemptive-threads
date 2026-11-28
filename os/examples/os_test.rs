@@ -86,6 +86,7 @@ fn main() {
         ("console_line_discipline", console_line_discipline),
         ("console_two_readers", console_two_readers),
         ("ctrl_c_kills_foreground", ctrl_c_kills_foreground),
+        ("job_control", job_control),
         ("shell_session", shell_session),
         ("resources_back_to_baseline", resources_back_to_baseline),
     ];
@@ -637,6 +638,19 @@ fn console_two_readers() -> TestResult {
     Ok(String::from("20 lines, each read once; neither reader saw a false EOF"))
 }
 
+/// The console's session leader decides the foreground; jobs cannot take
+/// it, drop it or switch raw mode while in the background.
+fn job_control() -> TestResult {
+    console::flush_input();
+    let out = Output::capture();
+    let pid = spawn_with("jobctl", &["leader"], SpawnOptions { output: out.clone(), console_session: true, ..Default::default() })?;
+    let st = wait(pid)?;
+    let text = String::from_utf8_lossy(&out.captured()).into_owned();
+    ensure!(st == 0, "jobctl leader failed check {} ({:?})", st, text);
+    ensure!(console::session() == 0 && console::foreground() == 0, "console still owned after the leader exited");
+    Ok(String::from(text.trim_end()))
+}
+
 struct Typist {
     mark: usize,
 }
@@ -670,7 +684,7 @@ impl Typist {
 fn shell_session() -> TestResult {
     console::flush_input();
     console::capture_start();
-    let sh = spawn_with("/bin/sh", &[], SpawnOptions { files: Some(FdTable::console()), ..Default::default() })?;
+    let sh = spawn_with("/bin/sh", &[], SpawnOptions { files: Some(FdTable::console()), console_session: true, ..Default::default() })?;
     let t = Instant::now();
     while !String::from_utf8_lossy(&console::captured()).contains("pt-os> ") {
         ensure!(t.elapsed() < Duration::from_secs(5), "no prompt from sh");

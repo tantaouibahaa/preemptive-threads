@@ -258,12 +258,16 @@ impl Shell {
         }
         let mut status = 0;
         let mut interrupted: Option<u32> = None;
+        let mut prev_fg: Option<i64> = None;
         for (pid, pgid) in targets {
             if interrupted.is_some_and(|g| g != pgid) {
                 break;
             }
             if pgid != 0 {
-                ulib::setfg(pgid);
+                let prev = ulib::setfg(pgid);
+                if prev >= 0 && prev_fg.is_none() {
+                    prev_fg = Some(prev);
+                }
             }
             match ulib::wait_pid(pid) {
                 Ok(s) => {
@@ -280,7 +284,9 @@ impl Shell {
             }
             self.jobs.retain(|j| j.pid != pid);
         }
-        ulib::setfg(0);
+        if let Some(prev) = prev_fg {
+            ulib::setfg(prev as u32);
+        }
         if only.is_none() && interrupted.is_none() {
             self.reap();
         }
@@ -478,7 +484,9 @@ impl Shell {
             }
             return 0;
         }
-        ulib::setfg(pgid);
+        // The job gets the console; afterwards it goes back to whoever had
+        // it (0, i.e. us, for the login shell; a nested shell's own group).
+        let prev_fg = ulib::setfg(pgid);
         let mut status = 0;
         for &pid in &pids {
             match ulib::wait_pid(pid) {
@@ -492,7 +500,9 @@ impl Shell {
                 }
             }
         }
-        ulib::setfg(0);
+        if prev_fg >= 0 {
+            ulib::setfg(prev_fg as u32);
+        }
         if last_missing {
             NOT_FOUND
         } else {
