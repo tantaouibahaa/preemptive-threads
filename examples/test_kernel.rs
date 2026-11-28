@@ -325,32 +325,64 @@ fn channel_disconnect() -> TestResult {
 
 fn sleep_accuracy() -> TestResult {
     let mut report = String::new();
+    let ticks = || pt::stats().cpus.iter().map(|c| c.ticks).sum::<u64>();
     for ms in [5u64, 20, 50] {
-        let t = Instant::now();
+        let (t, k) = (Instant::now(), ticks());
         thread::sleep(Duration::from_millis(ms));
         let got = t.elapsed();
         ensure!(got >= Duration::from_millis(ms), "sleep({} ms) returned after {:?}", ms, got);
-        ensure!(got < Duration::from_millis(ms + 40), "sleep({} ms) took {:?}", ms, got);
+        // Late only counts if the cores kept ticking: under `-icount` QEMU's
+        // clock can jump ahead with no timer interrupts in between, and
+        // then nobody could have woken us.
+        let ticked = ticks() - k;
+        let expected = got.as_millis() as u64 * pt::stats().cpus_online() as u64;
+        ensure!(
+            got < Duration::from_millis(ms + 40) || ticked * 10 < expected * 9,
+            "sleep({} ms) took {:?} although the cores ticked {} times",
+            ms,
+            got,
+            ticked
+        );
         report += &format!("{}ms->{}us ", ms, got.as_micros());
     }
-    // Concurrent sleepers wake in deadline order.
-    let (tx, rx) = channel::<u64>(8);
+    // Concurrent sleepers wake in deadline order. Each one reports its own
+    // deadline: a thread that started late (under `-icount` a core can fall
+    // behind the others by more than the 10 ms between the sleeps) has a
+    // later deadline, and must then wake later. Deadlines in the same tick
+    // may wake on two cores at once, in either order.
+    let (tx, rx) = channel::<(u64, u64, u64)>(8);
     let hs: Vec<_> = [40u64, 10, 30, 20]
         .into_iter()
         .map(|ms| {
             let tx = tx.clone();
             thread::spawn(move || {
+                let deadline = Instant::now().ticks() + pt::arch::timer::ns_to_ticks(ms * 1_000_000);
                 thread::sleep(Duration::from_millis(ms));
-                tx.send(ms).unwrap();
+                tx.send((deadline, ms, Instant::now().ticks())).unwrap();
             })
         })
         .collect();
     drop(tx);
-    let order: Vec<u64> = core::iter::from_fn(|| rx.recv().ok()).collect();
+    let k = ticks();
+    let woke: Vec<(u64, u64, u64)> = core::iter::from_fn(|| rx.recv().ok()).collect();
+    let k = ticks() - k;
     for h in hs {
         h.join();
     }
-    ensure!(order == [10, 20, 30, 40], "wake order {:?}", order);
+    let order: Vec<u64> = woke.iter().map(|w| w.1).collect();
+    // By when each one ran, not by who got to the channel first: sleepers
+    // woken in the same tick (deadlines close together, or passed at once
+    // by a clock jump) run on several cores at the same time.
+    let slack = pt::arch::timer::ns_to_ticks(2_000_000);
+    let in_order = woke.iter().all(|a| woke.iter().all(|b| a.0 >= b.0 || a.2 <= b.2 + slack));
+    ensure!(
+        woke.len() == 4 && in_order,
+        "wake order {:?}: deadlines {:?}, ran at {:?} (the cores ticked {} times)",
+        order,
+        woke.iter().map(|w| w.0).collect::<Vec<_>>(),
+        woke.iter().map(|w| w.2).collect::<Vec<_>>(),
+        k
+    );
     Ok(format!("{}order {:?}", report, order))
 }
 
