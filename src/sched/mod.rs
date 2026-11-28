@@ -620,11 +620,14 @@ fn schedule_impl(preempting: bool) {
 
     let now = arch::timer::counter();
     prev.run_ticks.fetch_add(now.saturating_sub(prev.switched_in.load(Ordering::Relaxed)), Ordering::Relaxed);
+    // Everything a reader of a `Running` thread may look at (`last_cpu`,
+    // stored by the pick, `switched_in`, `cpus_ran`) is stored before the
+    // state, which is a release store.
     next.switched_in.store(now, Ordering::Relaxed);
     next.on_cpu.store(true, Ordering::Relaxed);
-    next.set_state(RUNNING);
     next.cpus_ran.fetch_or(1 << cpu.id, Ordering::Relaxed);
     next.slice_left.store(TIME_SLICE.load(Ordering::Relaxed), Ordering::Relaxed);
+    next.set_state(RUNNING);
     cpu.switches.fetch_add(1, Ordering::Relaxed);
     if preempting && prev_state == RUNNING && !prev.is_idle {
         cpu.preemptions.fetch_add(1, Ordering::Relaxed);
