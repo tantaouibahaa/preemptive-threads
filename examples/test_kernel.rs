@@ -105,6 +105,7 @@ fn main() {
         ("cpu_time_monotonic", cpu_time_monotonic),
         ("serror_unmasked", serror_unmasked),
         ("early_timer_irq_ignored", early_timer_irq_ignored),
+        ("sleep_deadline_saturates", sleep_deadline_saturates),
         ("threads_reaped", threads_reaped),
     ];
     let names: Vec<&'static str> = tests.iter().map(|t| t.0).collect();
@@ -842,6 +843,28 @@ fn cntp_cval() -> u64 {
     // SAFETY: reading the timer comparator has no side effects.
     unsafe { core::arch::asm!("mrs {}, cntp_cval_el0", out(reg) v, options(nomem, nostack, preserves_flags)) };
     v
+}
+
+/// A sleep whose deadline is past the end of the counter means "forever"
+/// (it used to overflow and panic).
+fn sleep_deadline_saturates() -> TestResult {
+    let mut report = String::new();
+    for d in [Duration::MAX, Duration::from_secs(u64::MAX / 4)] {
+        let h = thread::spawn(move || thread::sleep_interruptible(d));
+        let t = Instant::now();
+        while h.thread().state() != pt::ThreadState::Blocked {
+            ensure!(!h.is_finished(), "sleep({:?}) returned at once: {:?}", d, h.join());
+            ensure!(t.elapsed() < Duration::from_secs(2), "sleeper never blocked");
+            thread::sleep(Duration::from_millis(1));
+        }
+        thread::sleep(Duration::from_millis(5));
+        ensure!(!h.is_finished(), "sleep({:?}) woke up by itself", d);
+        h.thread().interrupt();
+        let r = h.join();
+        ensure!(r.is_err(), "interrupted sleep returned {:?}", r);
+        report += &format!("{}s ", d.as_secs());
+    }
+    Ok(report + "slept until interrupted")
 }
 
 fn threads_reaped() -> TestResult {

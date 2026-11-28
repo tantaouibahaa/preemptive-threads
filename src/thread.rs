@@ -239,7 +239,11 @@ pub fn sleep(d: Duration) {
         yield_now();
         return;
     }
-    sleep_until(Instant::now() + d);
+    // Saturate: a deadline past the end of the counter is "forever".
+    match Instant::now().checked_add(d) {
+        Some(deadline) => sleep_until(deadline),
+        None => sched::sleep::sleep_until(u64::MAX),
+    }
 }
 
 /// Block the calling thread for at least `d`, unless it is interrupted
@@ -248,7 +252,8 @@ pub fn sleep_interruptible(d: Duration) -> Result<(), Interrupted> {
     if sched::current().interrupt_pending.load(Ordering::SeqCst) {
         return Err(Interrupted);
     }
-    if sched::sleep::sleep_until_interruptible((Instant::now() + d).ticks()) {
+    let deadline = Instant::now().checked_add(d).map_or(u64::MAX, |i| i.ticks());
+    if sched::sleep::sleep_until_interruptible(deadline) {
         Ok(())
     } else {
         Err(Interrupted)
