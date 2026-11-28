@@ -33,8 +33,14 @@ impl Pl011 {
         (self.base + off) as *mut u32
     }
 
-    /// Configure 8N1 with FIFOs. `divisor` is `(IBRD, FBRD)`:
-    /// `uart_clk / (16 * baud)` as integer part and `round(frac * 64)`.
+    /// Configure 8N1 with FIFOs, all interrupts masked. `divisor` is
+    /// `(IBRD, FBRD)`: `uart_clk / (16 * baud)` as integer part and
+    /// `round(frac * 64)`.
+    ///
+    /// Whatever the firmware left in the transmit FIFO is given time to go
+    /// out first: BUSY only clears while the UART is enabled, so waiting
+    /// for it after disabling could hang. The wait is bounded, in case the
+    /// UART is stuck (e.g. no clock).
     ///
     /// # Safety
     ///
@@ -42,8 +48,17 @@ impl Pl011 {
     pub unsafe fn init(&self, divisor: (u32, u32)) {
         // SAFETY: MMIO accesses to the UART owned by this driver.
         unsafe {
+            // 32 bytes at 9600 baud take 33 ms; a device read takes well
+            // over 100 ns, so this is plenty and still bounded.
+            for _ in 0..1_000_000 {
+                if read_volatile(self.reg(FR)) & FR_BUSY == 0 {
+                    break;
+                }
+                core::hint::spin_loop();
+            }
             write_volatile(self.reg(CR), 0);
-            while read_volatile(self.reg(FR)) & FR_BUSY != 0 {}
+            write_volatile(self.reg(LCRH), 0); // FEN = 0 flushes both FIFOs
+            write_volatile(self.reg(IMSC), 0);
             write_volatile(self.reg(ICR), 0x7ff);
             write_volatile(self.reg(IBRD), divisor.0);
             write_volatile(self.reg(FBRD), divisor.1);

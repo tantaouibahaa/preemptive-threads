@@ -84,13 +84,20 @@ _start:
     mov     w1, #(1 << 15)
     bl      set_pull
 
-    // PL011: off, wait until idle, 115200 8N1 with FIFOs, no interrupts.
-    str     wzr, [x23, #CR]
+    // PL011: let what the firmware was sending go out (BUSY only clears
+    // while the UART is enabled; bounded, in case it never does), then
+    // off, FIFOs flushed (LCRH.FEN = 0), 115200 8N1 with FIFOs, no
+    // interrupts.
+    ldr     w1, =1000000
 4:  ldr     w0, [x23, #FR]
-    tbnz    w0, #3, 4b
+    tbz     w0, #3, 5f
+    subs    w1, w1, #1
+    b.ne    4b
+5:  str     wzr, [x23, #CR]
+    str     wzr, [x23, #LCRH]
+    str     wzr, [x23, #IMSC]
     mov     w0, #0x7ff
     str     w0, [x23, #ICR]
-    str     wzr, [x23, #IMSC]
     mov     w0, #26
     str     w0, [x23, #IBRD]
     mov     w0, #3
