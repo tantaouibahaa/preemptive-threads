@@ -85,9 +85,10 @@ pub const fn device_block(addr: u64) -> u64 {
 /// MAIR_EL1: attr0 = Device-nGnRnE, attr1 = Normal WB RW-allocate.
 pub const MAIR: u64 = 0x0000_ff00;
 
-/// TCR_EL1: T0SZ=25, IRGN0/ORGN0 = WB-WA, SH0 = inner, TG0 = 4K, EPD1 = 1,
-/// IPS = 32-bit. A1 = 0 (the ASID comes from TTBR0), AS = 0 (8-bit ASIDs).
-pub const TCR: u64 = 25 | (1 << 8) | (1 << 10) | (3 << 12) | (1 << 23);
+/// TCR_EL1: T0SZ=25, IRGN0/ORGN0 = WB-WA, SH0 = inner, TG0 = 4K, EPD1 = 1
+/// (no TTBR1 walks) with TG1 = 4K (0b10; 0b00 is reserved), IPS = 32-bit.
+/// A1 = 0 (the ASID comes from TTBR0), AS = 0 (8-bit ASIDs).
+pub const TCR: u64 = 25 | (1 << 8) | (1 << 10) | (3 << 12) | (1 << 23) | (2 << 30);
 
 /// SCTLR_EL1 with the MMU, data cache and instruction cache enabled
 /// (0x30D00800 are the ARMv8.0 RES1 bits). EL0 may not use cache

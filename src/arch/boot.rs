@@ -43,6 +43,9 @@ _start:
 0:  wfe
     b       0b
 1:
+    // Keep what the firmware passed in x0 (the Pi's device tree).
+    adrp    x9, __pt_boot_dtb
+    str     x0, [x9, :lo12:__pt_boot_dtb]
     mrs     x20, CurrentEL
     lsr     x20, x20, #2
     bl      __pt_el_to_el1
@@ -156,6 +159,7 @@ __pt_cpu_setup:
     // no EL0 PMU access, both EL1 timers off until the scheduler arms one.
     msr     mdscr_el1, xzr
     msr     pmuserenr_el0, xzr
+    msr     tpidrro_el0, xzr        // nothing left over for EL0 to read
     msr     cntp_ctl_el0, xzr
     msr     cntv_ctl_el0, xzr
     // CNTKCTL_EL1: EL0 may read the counters (EL0PCTEN, EL0VCTEN) but not
@@ -183,6 +187,13 @@ __pt_cpu_setup:
     isb
     ret
 .ltorg
+
+.section .data
+.balign 8
+// In .data, not .bss: written before .bss is cleared.
+.global __pt_boot_dtb
+__pt_boot_dtb:
+    .quad 0
 "#,
     l1 = sym super::mmu::BOOT_L1,
     l2 = sym super::mmu::BOOT_L2,
@@ -222,6 +233,16 @@ extern "C" {
 /// `(start, end)` of the heap region reserved by the linker script.
 pub fn heap_region() -> (usize, usize) {
     (core::ptr::addr_of!(__heap_start) as usize, core::ptr::addr_of!(__heap_end) as usize)
+}
+
+/// What the firmware passed to the boot core in x0: on the Pi, the
+/// address of the device tree blob (0 if there was none).
+pub fn firmware_dtb() -> usize {
+    extern "C" {
+        static __pt_boot_dtb: u64;
+    }
+    // SAFETY: written once by `_start` before any Rust code runs.
+    unsafe { core::ptr::read_volatile(core::ptr::addr_of!(__pt_boot_dtb)) as usize }
 }
 
 /// `(start, end)` of the kernel image including boot stacks and heap.
