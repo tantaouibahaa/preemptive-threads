@@ -302,6 +302,21 @@ pub fn set_raw(raw: bool) {
     }
 }
 
+/// Everything in the input queue: bytes and end-of-file marks.
+pub fn queued() -> usize {
+    INPUT.lock().queue.len()
+}
+
+/// Bytes received but not yet seen by the console thread (diagnostics).
+pub fn rx_pending() -> usize {
+    RX.lock().len
+}
+
+/// Whether the console is in raw mode.
+pub fn is_raw() -> bool {
+    INPUT.lock().raw
+}
+
 /// [`set_raw`] for process group `pgid`: waits (interruptibly) until it is
 /// the foreground.
 pub fn set_raw_as(raw: bool, pgid: Pid) -> Result<(), Errno> {
@@ -349,10 +364,13 @@ pub fn session() -> Pid {
 }
 
 /// Process `pid` exited: if it led the console's session, the console is
-/// nobody's any more (and has no foreground group).
+/// nobody's any more (and has no foreground group), and input typed for
+/// that session is dropped, as on a hangup: the next shell starts clean
+/// instead of reading the old one's typeahead (or its next Ctrl-D).
 pub fn session_ended(pid: Pid) {
     if SESSION.compare_exchange(pid, 0, Ordering::AcqRel, Ordering::Acquire).is_ok() {
         set_foreground(0);
+        flush_input();
     }
 }
 
@@ -376,7 +394,7 @@ pub fn capture_stop() -> Vec<u8> {
     CAPTURE.lock().take().unwrap_or_default()
 }
 
-/// Drop any pending input (tests).
+/// Drop any pending input and the line being typed.
 pub fn flush_input() {
     let mut inp = INPUT.lock();
     inp.queue.clear();

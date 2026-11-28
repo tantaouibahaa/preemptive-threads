@@ -88,6 +88,7 @@ fn main() {
         ("console_line_discipline", console_line_discipline),
         ("console_two_readers", console_two_readers),
         ("typeahead_survives_job_switch", typeahead_survives_job_switch),
+        ("session_end_drops_input", session_end_drops_input),
         ("ctrl_c_kills_foreground", ctrl_c_kills_foreground),
         ("ctrl_c_races_spawn", ctrl_c_races_spawn),
         ("spawn_after_killing_a_group_member", spawn_after_killing_a_group_member),
@@ -680,6 +681,42 @@ fn typeahead_survives_job_switch() -> TestResult {
     console::set_raw(false);
     ensure!(console::available() == 0, "{} bytes left", console::available());
     Ok(String::from("partial line kept across two foreground changes"))
+}
+
+/// Start `sh` on the console as its session leader and wait for a prompt.
+fn start_shell() -> Result<Pid, String> {
+    let mark = console::captured().len();
+    let sh = spawn_with("/bin/sh", &[], SpawnOptions { files: Some(FdTable::console()), console_session: true, ..Default::default() })?;
+    let t = Instant::now();
+    while !String::from_utf8_lossy(&console::captured()[mark..]).contains("pt-os> ") {
+        ensure!(t.elapsed() < Duration::from_secs(5), "no prompt from sh");
+        thread::sleep(Duration::from_millis(5));
+    }
+    Ok(sh)
+}
+
+/// Input left over when the console's session ends (typed ahead for the
+/// shell, Ctrl-Ds after the one that ended it) is dropped: it used to be
+/// read by the next shell, which then ended at once on the next Ctrl-D, and
+/// so on (found by the console input fuzz).
+fn session_end_drops_input() -> TestResult {
+    console::flush_input();
+    console::capture_start();
+    let sh = start_shell()?;
+    // Typed while `sleep` runs: an end of file for sh, then more input.
+    console::inject(b"sleep 1\r\x04\x04junk\r");
+    let t = Instant::now();
+    while !String::from_utf8_lossy(&console::captured()).contains("junk") {
+        ensure!(t.elapsed() < Duration::from_secs(2), "typeahead not echoed");
+        thread::sleep(Duration::from_millis(2));
+    }
+    let st = wait(sh)?;
+    let left = console::queued();
+    console::capture_stop();
+    console::flush_input();
+    ensure!(st == 0, "sh exit status {}", st);
+    ensure!(left == 0, "{} bytes and EOFs of the ended session's input left for the next reader", left);
+    Ok(String::from("sh ended on Ctrl-D; the rest of its typeahead was dropped"))
 }
 
 fn ctrl_c_kills_foreground() -> TestResult {
