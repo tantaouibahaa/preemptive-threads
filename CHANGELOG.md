@@ -147,6 +147,17 @@ kernel and `user/` holds the programs.
   sleep late if the cores kept ticking (`-icount` can jump the clock).
 
 ### Fixed
+- EL1 executes only the kernel's code. All RAM used to be mapped
+  writable and executable at EL1 (no PXN, `SCTLR_EL1.WXN` clear), so a
+  user process's frames could be run by the kernel through the identity
+  map (a ret2dir-style surface). Now every RAM block is PXN except the
+  2 MiB block holding the code, which a level-3 table maps page by page:
+  the code read-only and executable, the rest PXN; WXN is set, and no
+  frame shares that block. `make test-pxn` checks that a kernel call
+  into a user frame takes an instruction abort.
+- `free_frame` detects a double free, or a frame the allocator never
+  handed out, with a bitmap of allocated frames and panics
+  (`try_free_frame` returns the error).
 - The thread test kernel's watchdog is disarmed before the verdict, so
   it cannot fire after a non-semihosting exit.
 - Console output no longer keeps IRQs masked while it waits for the UART:

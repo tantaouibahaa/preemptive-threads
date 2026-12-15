@@ -1,8 +1,9 @@
 # preemptive-threads: build, run and test targets.
 #
 #   make                 user programs -> initrd -> pt-os kernel (and the examples)
-#   make test            thread tests, OS tests and shell sessions on every emulated machine
+#   make test            thread tests, the PXN negative test, OS tests and shell sessions on every emulated machine
 #   make test-threads    the thread test kernel (examples/test_kernel.rs) on every machine
+#   make test-pxn        negative test on every machine: EL1 calling a user frame must take an instruction abort
 #   make test-os         the OS test kernel (os/examples/os_test.rs) on every machine
 #   make test-shell      a scripted shell session typed into pt-os's serial port on every machine
 #   make test-virt       QEMU virt, entered at EL1 (PSCI over HVC)
@@ -59,6 +60,7 @@ export CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS := true
 endif
 
 .PHONY: test-virt-gicv3 test-os-virt-gicv3 test-shell-virt-gicv3
+.PHONY: test-pxn test-pxn-virt test-pxn-virt-el2 test-pxn-raspi3b build/test-pxn-virt.elf build/test-pxn-raspi3b.img
 .PHONY: test-hvf test-threads-hvf test-os-hvf test-shell-hvf build/test-hvf.elf build/os-test-hvf.elf build/pt-os-hvf.elf
 .PHONY: all build user test test-threads test-os test-virt test-virt-el2 test-raspi3b \
         test-os-virt test-os-virt-el2 test-os-raspi3b test-shell test-shell-virt test-shell-virt-el2 \
@@ -104,6 +106,36 @@ test-raspi3b: build/test-raspi3b.img
 	grep -Eq "$(PASS_MARKER)" build/test-raspi3b.log
 
 test-threads: test-virt test-virt-el2 test-raspi3b
+
+# --- negative test: EL1 never executes a user frame -----------------------
+
+# The test kernel with only the crash test `exec_user_frame`: kernel code
+# calls the frame of a user code page through the identity map. PXN must
+# stop it with an instruction abort at that address, a fatal exception
+# (exit status 3); returning from the call fails the test (exit status 1).
+PXN_CHECK = st=$$?; addr=$$(grep -ao 'calling user frame 0x[0-9a-f]*' $(1) | awk '{print $$4}'); \
+	test $$st -eq 3 && test -n "$$addr" && grep -aq 'EC=0x21: instruction abort' $(1) && grep -aq "FAR_EL1=$$addr" $(1)
+
+build/test-pxn-virt.elf:
+	@mkdir -p build
+	PT_TESTS=exec_user_frame $(CARGO) build -j$(JOBS) --release --target-dir $(VIRT_DIR) --example test_kernel --features qemu-virt,semihosting$(XF)
+	cp $(VIRT_OUT)/test_kernel $@
+
+build/test-pxn-raspi3b.img:
+	@mkdir -p build
+	PT_TESTS=exec_user_frame $(CARGO) build -j$(JOBS) --release --target-dir $(RPI_DIR) --example test_kernel --features semihosting$(XF)
+	$(OBJCOPY) -O binary $(RPI_OUT)/test_kernel $@
+
+test-pxn-virt: build/test-pxn-virt.elf
+	scripts/qemu-run.sh virt $< $(TIMEOUT) build/test-pxn-virt.log; $(call PXN_CHECK,build/test-pxn-virt.log)
+
+test-pxn-virt-el2: build/test-pxn-virt.elf
+	scripts/qemu-run.sh virt-el2 $< $(TIMEOUT) build/test-pxn-virt-el2.log; $(call PXN_CHECK,build/test-pxn-virt-el2.log)
+
+test-pxn-raspi3b: build/test-pxn-raspi3b.img
+	scripts/qemu-run.sh raspi3b $< $(TIMEOUT) build/test-pxn-raspi3b.log; $(call PXN_CHECK,build/test-pxn-raspi3b.log)
+
+test-pxn: test-pxn-virt test-pxn-virt-el2 test-pxn-raspi3b
 
 # --- OS test kernel ---------------------------------------------------------
 
@@ -187,7 +219,7 @@ test-shell-raspi3b: build/pt-os-kernel8.img
 
 test-shell: test-shell-virt test-shell-virt-el2 test-shell-raspi3b
 
-test: test-threads test-os test-shell
+test: test-threads test-pxn test-os test-shell
 
 # --- Apple silicon (Hypervisor.framework) ----------------------------------
 

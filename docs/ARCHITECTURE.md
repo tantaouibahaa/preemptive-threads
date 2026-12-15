@@ -29,11 +29,13 @@ test modes.
        ▼
   stack = __boot_stacks_top - cpu * 64 KiB
        │
-  core 0 only: BOOT_L1[0] = &BOOT_L2 | table
+  core 0 only: BOOT_L1[kernel GiB] = &BOOT_L2 | table,
+               BOOT_L2[kernel block] = &BOOT_L3 | table,
+               BOOT_L3 = the kernel's 2 MiB block in pages (code RX, rest PXN)
        ▼
   __pt_cpu_setup: CPACR_EL1.FPEN, MDSCR_EL1 = PMUSERENR_EL0 = TPIDRRO_EL0 = 0, EL1 timers off,
                   MAIR/TCR/TTBR0, TLB + I-cache invalidate,
-                  SCTLR_EL1 = M | C | I, VBAR_EL1
+                  SCTLR_EL1 = M | C | I | WXN, VBAR_EL1
        │
   core 0: clear .bss ─► boot_primary(boot_el)      cores 1-3: boot_secondary(cpu)
           TPIDR_EL1 = &PERCPU[0]                    TPIDR_EL1 = &PERCPU[cpu]
@@ -62,8 +64,9 @@ Load/store-exclusive (what Rust atomics compile to without LSE) then needs a
 global exclusive monitor, which the BCM2837 does not have, so atomics would
 spin forever on real hardware. QEMU does not model this. The kernel therefore
 enables the MMU with an identity map on every core before any Rust code runs.
-The translation tables are `static` data built by `const fn`s; assembly only
-patches one descriptor.
+The translation tables are `static` data built by `const fn`s; assembly
+only links the kernel's GiB and 2 MiB block to the next level and fills
+in the level-3 table of that block, which depends on linker symbols.
 
 * 4 KiB granule, 39-bit VA (T0SZ = 25), walk starts at level 1. TTBR1
   walks are off (EPD1).
@@ -72,15 +75,26 @@ patches one descriptor.
   invalidations only reach entries with the same VMID.
 * MAIR: index 0 = Device-nGnRnE, index 1 = Normal WB RW-allocate.
 * RAM is Normal, Inner Shareable; MMIO is Device, PXN/UXN.
-* Every kernel mapping is EL1-only (AP[2:1] = 00), UXN and global (nG = 0).
+* Every kernel mapping is EL1-only (AP[1] = 0), UXN and global (nG = 0).
+* **EL1 executes only the kernel's code**, `__kernel_start..__text_end`
+  (`.text.boot`, `.vectors`, `.text`). The 2 MiB block holding it is split
+  into 4 KiB pages by `BOOT_L3`: the code pages read-only and executable
+  at EL1, every other page (rodata, data, bss, stacks, the start of the
+  heap, and on the Pi the spin table below the image) read/write and PXN.
+  Every other RAM block is PXN, so a frame given to a user process can
+  never run at EL1 through the identity map; `SCTLR_EL1.WXN` is set too.
+  The linker scripts check that the code fits in one 2 MiB block, and the
+  frame allocator starts past that block.
 
 | region | Pi (BCM2837) | QEMU virt |
 |--------|--------------|-----------|
-| 0x0000_0000-0x1BFF_FFFF | RAM (2 MiB blocks) | MMIO (2 MiB blocks) |
+| 0x0000_0000-0x001F_FFFF | kernel block: 4 KiB pages (code RX, rest PXN) | MMIO (one 1 GiB block) |
+| 0x0020_0000-0x1BFF_FFFF | RAM (2 MiB blocks, PXN) | MMIO |
 | 0x1C00_0000-0x3EFF_FFFF | unmapped (GPU memory) | MMIO |
 | 0x3F00_0000-0x3FFF_FFFF | peripherals (Device) | MMIO |
-| 0x4000_0000-0x7FFF_FFFF | ARM-local block (Device) | RAM |
-| 0x8000_0000-0xBFFF_FFFF | unmapped | RAM |
+| 0x4000_0000-0x401F_FFFF | ARM-local block (Device) | kernel block: 4 KiB pages (code RX, rest PXN) |
+| 0x4020_0000-0x7FFF_FFFF | ARM-local block (Device) | RAM (2 MiB blocks, PXN) |
+| 0x8000_0000-0xBFFF_FFFF | unmapped | RAM (one 1 GiB block, PXN) |
 
 On the Pi the boot core asks the firmware for the ARM's memory (property
 mailbox, tag `GET_ARM_MEMORY`) and uses the smaller of its answer and
@@ -317,9 +331,9 @@ above, unchanged.
 
  process L1 (private, 4 KiB)
  ┌───────┬─────────────────────────────────────────────────────────────────┐
- │ [0]   │ ─► BOOT_L2 (shared by pointer)  first GiB in 2 MiB blocks      │  copied from BOOT_L1:
- │ [1]   │ RAM / ARM-local block           (as in BOOT_L1)                │  EL1-only, UXN, global
- │ [2]   │ RAM block (virt)                (as in BOOT_L1)                │
+ │ [0]   │ Pi: ─► BOOT_L2 (shared)  virt: MMIO block                      │  copied from BOOT_L1:
+ │ [1]   │ Pi: ARM-local block      virt: ─► BOOT_L2 (shared)             │  EL1-only, UXN, global;
+ │ [2]   │ RAM block (virt)                (as in BOOT_L1)                │  PXN but kernel code
  │ ...   │ invalid                                                         │
  │ [256] │ ─► private L2 ─► L3 tables      user window, 4 KiB pages       │  EL0, nG, PXN
  │ ...   │ invalid                                                         │
@@ -362,11 +376,14 @@ above, unchanged.
   and 4 MiB of frames are only for the kernel, so restarting the shell
   always works.
 * **Frames** come from `mem::frame`: all RAM from the end of the kernel
-  image (boot stacks and heap included) to `memory_map::RAM_END`
+  image (boot stacks and heap included, and never inside the 2 MiB block
+  of the kernel's code) to `memory_map::RAM_END`
   (virt: 512 MiB, the `-m` the scripts pass; Pi: 448 MiB, below the GPU
   carve-out of a Pi Zero 2 W). A free list threaded through the free frames,
   plus a bump pointer for frames never handed out. Frames are zeroed on
-  allocation. The page tables and every user page come from here.
+  allocation. The page tables and every user page come from here. A bitmap
+  of allocated frames makes `free_frame` panic on a double free or a frame
+  it never handed out (`try_free_frame` returns the error instead).
 * Code pages are cleaned to the point of unification and the I-caches of
   all cores invalidated (`ic ialluis`) before the program runs.
 * **No PAN on the Cortex-A53.** The kernel never dereferences a user

@@ -102,6 +102,8 @@ fn main() {
         ("fpu_state_preserved", fpu_state_preserved),
         ("console_write_keeps_irqs_on", console_write_keeps_irqs_on),
         ("memory_map", memory_map),
+        ("el1_executes_only_text", el1_executes_only_text),
+        ("frame_double_free_refused", frame_double_free_refused),
         ("act_led_heartbeat", act_led_heartbeat),
         ("cpu_time_monotonic", cpu_time_monotonic),
         ("serror_unmasked", serror_unmasked),
@@ -109,7 +111,7 @@ fn main() {
         ("sleep_deadline_saturates", sleep_deadline_saturates),
         ("threads_reaped", threads_reaped),
     ];
-    let tests = selected(tests);
+    let tests = selected(tests, CRASH_TESTS);
     let names: Vec<&'static str> = tests.iter().map(|t| t.0).collect();
     Builder::new().name("watchdog").priority(255).cpu(0).spawn(move || watchdog(names)).unwrap();
     let mut failed = 0;
@@ -163,14 +165,21 @@ fn main() {
     }
 }
 
+/// Tests that end in a fatal exception when the kernel is right: they run
+/// only when named in `PT_TESTS` (see `make test-pxn`).
+const CRASH_TESTS: &[Test] = &[("exec_user_frame", exec_user_frame)];
+
 /// The tests to run: all of them, or those named in `PT_TESTS` at build
-/// time (comma separated), each repeated `PT_TEST_REPEAT` times, e.g.
+/// time (comma separated, crash tests included), each repeated
+/// `PT_TEST_REPEAT` times, e.g.
 /// `PT_TESTS=fifo_wake_beats_low_hogs PT_TEST_REPEAT=200 make test-virt`.
-fn selected(all: &[Test]) -> Vec<Test> {
+fn selected(all: &[Test], crash: &[Test]) -> Vec<Test> {
     let repeat = option_env!("PT_TEST_REPEAT").and_then(|r| r.parse::<usize>().ok()).unwrap_or(1).max(1);
     let only = option_env!("PT_TESTS").filter(|s| !s.is_empty());
+    let named = |t: &&Test| only.is_some_and(|o| o.split(',').any(|n| n == t.0));
     let mut v = Vec::new();
-    for t in all.iter().filter(|t| only.is_none_or(|o| o.split(',').any(|n| n == t.0))) {
+    let chosen = all.iter().filter(|t| only.is_none() || named(t)).chain(crash.iter().filter(named));
+    for t in chosen {
         for _ in 0..repeat {
             v.push(*t);
         }
@@ -800,6 +809,87 @@ fn memory_map() -> TestResult {
     }
     #[cfg(feature = "qemu-virt")]
     Ok(format!("ram ends at {:#x}", end))
+}
+
+/// EL1 may execute the kernel's code and nothing else: the pages of
+/// `__kernel_start..__text_end` are executable (and read-only), every other
+/// page of their 2 MiB block, every other block of RAM, MMIO, a fresh frame
+/// and the frame of a user code page are not; SCTLR_EL1.WXN is set.
+fn el1_executes_only_text() -> TestResult {
+    use pt::arch::mmu::{el1_executable, AddressSpace, PagePerms, USER_BASE};
+    const BLOCK: usize = 2 << 20;
+    let (start, end) = pt::arch::boot::kernel_text();
+    let block = start & !(BLOCK - 1);
+    for va in (block..block + BLOCK).step_by(4096) {
+        let want = (start..end).contains(&va);
+        ensure!(el1_executable(va) == want, "page {:#x}: EL1-executable {}, want {}", va, !want, want);
+    }
+    // Blocks are mapped whole: one probe per 2 MiB block.
+    let ram_start = pt::platform::memory_map::RAM_START;
+    for va in (ram_start..pt::platform::ram_end()).step_by(BLOCK).filter(|&va| va != block) {
+        ensure!(!el1_executable(va), "RAM block {:#x} is EL1-executable", va);
+    }
+    #[cfg(feature = "qemu-virt")]
+    const MMIO: usize = 0x0900_0000;
+    #[cfg(not(feature = "qemu-virt"))]
+    const MMIO: usize = 0x3f20_0000;
+    ensure!(!el1_executable(MMIO), "MMIO {:#x} is EL1-executable", MMIO);
+    let frame = pt::mem::frame::alloc_frame().ok_or("no frame")?;
+    let fresh = el1_executable(frame);
+    pt::mem::frame::free_frame(frame);
+    ensure!(!fresh, "fresh frame {:#x} is EL1-executable", frame);
+    ensure!(frame >= block + BLOCK, "frame {:#x} shares the kernel text's 2 MiB block", frame);
+    let mut space = AddressSpace::new().map_err(|e| format!("{:?}", e))?;
+    let code = space.map(USER_BASE + 0x10_0000, PagePerms::RX).map_err(|e| format!("{:?}", e))?;
+    ensure!(!el1_executable(code), "user code frame {:#x} is EL1-executable", code);
+    drop(space);
+    let sctlr: u64;
+    // SAFETY: reading SCTLR_EL1 has no side effects.
+    unsafe { core::arch::asm!("mrs {}, sctlr_el1", out(reg) sctlr, options(nomem, nostack, preserves_flags)) };
+    ensure!(sctlr & (1 << 19) != 0, "SCTLR_EL1.WXN clear ({:#x})", sctlr);
+    Ok(format!("EL1 executes only {:#x}-{:#x}; WXN on", start, end))
+}
+
+/// `free_frame` refuses a frame that is already free, and one the
+/// allocator never handed out, and the counters stay right.
+fn frame_double_free_refused() -> TestResult {
+    use pt::mem::frame::{alloc_frame, try_free_frame, FreeError};
+    let before = pt::mem::frame_stats().free;
+    let a = alloc_frame().ok_or("no frame")?;
+    let b = alloc_frame().ok_or("no frame")?;
+    ensure!(try_free_frame(a) == Ok(()), "first free of {:#x} refused", a);
+    let again = try_free_frame(a);
+    ensure!(again == Err(FreeError::DoubleFree), "second free of {:#x}: {:?}", a, again);
+    let (kernel, _) = pt::arch::boot::kernel_region();
+    for bad in [b + 8, kernel, pt::platform::ram_end()] {
+        let r = try_free_frame(bad);
+        ensure!(r == Err(FreeError::BadFrame), "free of {:#x}: {:?}", bad, r);
+    }
+    // The refused frees left the free list alone: `a` comes back once.
+    let c = alloc_frame().ok_or("no frame")?;
+    ensure!(c == a, "realloc gave {:#x}, not {:#x}", c, a);
+    ensure!(try_free_frame(c) == Ok(()) && try_free_frame(b) == Ok(()), "freeing {:#x}, {:#x} failed", c, b);
+    let after = pt::mem::frame_stats().free;
+    ensure!(after == before, "free frames {} -> {}", before, after);
+    Ok(format!("double free of {:#x} and 3 bad frames refused", a))
+}
+
+/// Negative test (crash test, `make test-pxn`): kernel code calls into the
+/// frame of a user code page through the identity map. PXN must stop it
+/// with an instruction abort (a fatal exception, exit status 3); returning
+/// is a failure.
+fn exec_user_frame() -> TestResult {
+    use pt::arch::mmu::{sync_icache, AddressSpace, PagePerms, USER_BASE};
+    let mut space = AddressSpace::new().map_err(|e| format!("{:?}", e))?;
+    let pa = space.map(USER_BASE + 0x10_0000, PagePerms::RX).map_err(|e| format!("{:?}", e))?;
+    // SAFETY: the frame is mapped into `space` only, which no core runs.
+    unsafe { (pa as *mut u32).write_volatile(0xd65f_03c0) }; // ret
+    sync_icache(pa, 4);
+    println!("[PXN] calling user frame {:#018x} at EL1: expect an instruction abort", pa);
+    // SAFETY: the frame holds a `ret`; with PXN this never runs.
+    let f = unsafe { core::mem::transmute::<*const (), extern "C" fn()>(pa as *const ()) };
+    f();
+    Err(format!("EL1 executed user frame {:#x}", pa))
 }
 
 /// On the Pi, GPIO29 (the Zero 2 W's ACT LED) is an output and core 0's
