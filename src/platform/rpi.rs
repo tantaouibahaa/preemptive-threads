@@ -36,6 +36,8 @@ pub mod memory_map {
             // 0x3F00_0000..0x4000_0000 is the peripheral window. Between
             // the ARM's RAM and it is the GPU's memory (or nothing): left
             // unmapped, so a stray access faults instead of corrupting it.
+            // The entry of the kernel's block (linked at 0x8_0000) is
+            // patched at boot to point at BOOT_L3.
             t[i] = if addr >= 0x3f00_0000 {
                 device_block(addr)
             } else if addr < RAM_END as u64 {
@@ -67,7 +69,8 @@ pub mod memory_map {
 
     /// Level-1 entries (1 GiB each).
     pub const L1_ENTRIES: [u64; 512] = l1();
-    /// Level-2 entries for the first GiB (2 MiB each).
+    /// Level-2 entries for the first GiB, which holds the kernel (2 MiB
+    /// each).
     pub const L2_ENTRIES: [u64; 512] = l2();
 }
 

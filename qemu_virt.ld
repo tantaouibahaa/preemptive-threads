@@ -1,7 +1,7 @@
 /*
  * Linker script: QEMU virt. RAM starts at 0x40000000; QEMU places the DTB at the start of RAM, so the image is linked 512 KiB in.
  *
- * Layout: .text.boot | .vectors | .text | .rodata | .data | .bss |
+ * Layout: .text.boot | .vectors | .text | (__text_end) .rodata | .data | .bss |
  *         boot stacks (one 64 KiB stack per core) | heap
  */
 ENTRY(_start)
@@ -20,6 +20,13 @@ SECTIONS
     .vectors ALIGN(2048) : { KEEP(*(.vectors)) }
 
     .text ALIGN(4096) : { *(.text .text.*) }
+
+    /* The code ends here: EL1 may execute only __kernel_start..__text_end
+     * (mapped read-only by BOOT_L3, see src/arch/mmu.rs), which must lie in
+     * one 2 MiB block. */
+    . = ALIGN(4096);
+    __text_end = .;
+    ASSERT(__text_end <= (__kernel_start & ~0x1FFFFF) + 0x200000, "kernel text crosses a 2 MiB block boundary")
 
     .rodata ALIGN(4096) : { *(.rodata .rodata.*) }
 

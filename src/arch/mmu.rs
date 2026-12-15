@@ -2,25 +2,41 @@
 //!
 //! The MMU is enabled from assembly on every core before any Rust code runs,
 //! using statically initialised translation tables (they live in `.data`, so
-//! no code has to build them with the MMU and caches off).
+//! no code has to build them with the MMU and caches off), except for the
+//! few descriptors the boot core fills in from linker symbols first (see
+//! below).
 //!
 //! Translation regime: TTBR0_EL1 only, 4 KiB granule, 39-bit VA (T0SZ = 25),
-//! so the walk starts at level 1 with 1 GiB entries. The first GiB is
-//! described by a level-2 table with 2 MiB blocks, because on the BCM2837 RAM
-//! and peripherals share it.
+//! so the walk starts at level 1 with 1 GiB entries. The GiB holding the
+//! kernel image is described by a level-2 table ([`BOOT_L2`]) with 2 MiB
+//! blocks (on the BCM2837 RAM and peripherals share it), and the 2 MiB block
+//! holding the kernel's code by a level-3 table ([`BOOT_L3`]) with 4 KiB
+//! pages.
 //!
 //! Memory types (MAIR_EL1):
 //! - index 0: Device-nGnRnE (MMIO)
 //! - index 1: Normal, inner/outer write-back read/write-allocate (RAM)
 //!
-//! Every kernel mapping is EL1-only (AP\[2:1\] = 00) and never executable
+//! Every kernel mapping is EL1-only (AP\[1\] = 0) and never executable
 //! at EL0 (UXN), and global (nG = 0), so it is shared by all address spaces.
+//!
+//! # What EL1 may execute
+//!
+//! Only the kernel's code: the pages from `__kernel_start` to `__text_end`
+//! (`.text.boot`, `.vectors`, `.text`, see the linker scripts), mapped
+//! read-only ([`KERNEL_TEXT_PAGE`]). Every other kernel mapping is PXN: the
+//! rest of the kernel image's block ([`KERNEL_DATA_PAGE`]), all other RAM
+//! ([`normal_block`]), MMIO ([`device_block`]) and user pages. In
+//! particular a frame handed to a user process can never be executed at
+//! EL1 through the identity map. `SCTLR_EL1.WXN` is set as well, so any
+//! mapping writable in the EL1&0 regime is execute-never whatever its PXN
+//! and UXN bits say.
 //!
 //! # User address spaces
 //!
 //! A user process gets its own level-1 table ([`AddressSpace`]): a copy of
-//! the kernel's level-1 entries (the level-2 table of the first GiB is shared
-//! by pointer, not copied) plus entry 256, the user window
+//! the kernel's level-1 entries (the level-2 table of the kernel's GiB is
+//! shared by pointer, not copied) plus entry 256, the user window
 //! [`USER_BASE`]..[`USER_END`] (VA 256 GiB to 257 GiB), mapped with 4 KiB
 //! pages through a private level-2 and level-3 tables. User pages are nG,
 //! tagged with the address space's 8-bit ASID, and always PXN. Switching
@@ -44,13 +60,25 @@ use core::arch::asm;
 #[repr(C, align(4096))]
 pub struct PageTable(pub [u64; 512]);
 
-/// Level-1 table. Entry 0 is patched at boot to point at [`BOOT_L2`].
+/// Level-1 table. The entry of the GiB holding `__kernel_start` is
+/// patched at boot to point at [`BOOT_L2`].
 #[no_mangle]
 pub static mut BOOT_L1: PageTable = PageTable(L1_ENTRIES);
 
-/// Level-2 table describing the first GiB in 2 MiB blocks.
+/// Level-2 table describing the GiB holding the kernel image in 2 MiB
+/// blocks. The entry of the block holding `__kernel_start` is patched at
+/// boot to point at [`BOOT_L3`].
 #[no_mangle]
 pub static mut BOOT_L2: PageTable = PageTable(L2_ENTRIES);
+
+/// Level-3 table describing the 2 MiB block holding `__kernel_start` in
+/// 4 KiB pages, filled at boot (before the MMU is on) by the boot core:
+/// [`KERNEL_TEXT_PAGE`] for the pages of `__kernel_start..__text_end`,
+/// [`KERNEL_DATA_PAGE`] for the others. In `.data`, not `.bss`: it is
+/// written before `.bss` is cleared.
+#[no_mangle]
+#[link_section = ".data.pt_boot_l3"]
+pub static mut BOOT_L3: PageTable = PageTable([0; 512]);
 
 const VALID_BLOCK: u64 = 0b01;
 const VALID_TABLE: u64 = 0b11;
@@ -59,6 +87,8 @@ const ATTR_DEVICE: u64 = 0 << 2;
 const ATTR_NORMAL: u64 = 1 << 2;
 /// AP[2:1] = 00: read/write at EL1, no access at EL0.
 const AP_EL1_RW: u64 = 0b00 << 6;
+/// AP[2:1] = 10: read-only at EL1, no access at EL0.
+const AP_EL1_RO: u64 = 0b10 << 6;
 /// AP[2:1] = 01: read/write at EL1 and EL0.
 const AP_EL0_RW: u64 = 0b01 << 6;
 /// AP[2:1] = 11: read-only at EL1 and EL0.
@@ -72,10 +102,19 @@ const UXN: u64 = 1 << 54;
 const PXN_TABLE: u64 = 1 << 59;
 const ADDR_MASK: u64 = 0x0000_ffff_ffff_f000;
 
-/// Block descriptor for cacheable RAM: EL1 only, never executable at EL0.
+/// Block descriptor for cacheable RAM: EL1 only, never executable (PXN:
+/// EL1 executes only the pages of [`BOOT_L3`] that hold kernel code).
 pub const fn normal_block(addr: u64) -> u64 {
-    addr | VALID_BLOCK | ATTR_NORMAL | SH_INNER | AF | AP_EL1_RW | UXN
+    addr | VALID_BLOCK | ATTR_NORMAL | SH_INNER | AF | AP_EL1_RW | PXN | UXN
 }
+
+/// Attributes of a [`BOOT_L3`] page holding kernel code (`pa |
+/// KERNEL_TEXT_PAGE`): read-only and executable at EL1, no EL0 access.
+pub const KERNEL_TEXT_PAGE: u64 = VALID_PAGE | ATTR_NORMAL | SH_INNER | AF | AP_EL1_RO | UXN;
+
+/// Attributes of every other [`BOOT_L3`] page (`pa | KERNEL_DATA_PAGE`):
+/// read/write at EL1, never executable, no EL0 access.
+pub const KERNEL_DATA_PAGE: u64 = VALID_PAGE | ATTR_NORMAL | SH_INNER | AF | AP_EL1_RW | PXN | UXN;
 
 /// Block descriptor for MMIO (EL1 only, never executable).
 pub const fn device_block(addr: u64) -> u64 {
@@ -91,16 +130,18 @@ pub const MAIR: u64 = 0x0000_ff00;
 pub const TCR: u64 = 25 | (1 << 8) | (1 << 10) | (3 << 12) | (1 << 23) | (2 << 30);
 
 /// SCTLR_EL1 with the MMU, data cache and instruction cache enabled
-/// (0x30D00800 are the ARMv8.0 RES1 bits). EL0 may not use cache
+/// (0x30D00800 are the ARMv8.0 RES1 bits) and WXN (bit 19: memory writable
+/// in the EL1&0 regime is never executable). EL0 may not use cache
 /// maintenance, DC ZVA, CTR_EL0, WFI/WFE or DAIF (UCI, DZE, UCT, nTWI, nTWE
 /// and UMA are all 0), and alignment checking is off.
-pub const SCTLR_MMU_ON: u64 = 0x30D0_0800 | (1 << 12) | (1 << 2) | 1;
+pub const SCTLR_MMU_ON: u64 = 0x30D0_0800 | (1 << 19) | (1 << 12) | (1 << 2) | 1;
 
 /// SCTLR_EL1 value used before the MMU is enabled.
 pub const SCTLR_MMU_OFF: u64 = 0x30D0_0800;
 
 /// Make the 2 MiB blocks of the boot identity map that cover
-/// `start..end` (2 MiB aligned, within the first GiB) invalid, on every
+/// `start..end` (2 MiB aligned, within the first GiB, which [`BOOT_L2`]
+/// describes on the Pi, the only board that needs this) invalid, on every
 /// core. For RAM the board turns out not to have.
 ///
 /// # Safety
@@ -132,6 +173,38 @@ pub fn is_mapped(va: usize) -> bool {
         super::irq_restore(irq);
     }
     par & 1 == 0
+}
+
+/// Whether code at EL1 may execute `va` through the kernel's own tables:
+/// a software walk of [`BOOT_L1`], [`BOOT_L2`] and [`BOOT_L3`] reaching a
+/// valid entry with no PXNTable on the way, PXN clear and (since
+/// `SCTLR_EL1.WXN` is set) read-only at EL1. Nothing is accessed at `va`.
+pub fn el1_executable(va: usize) -> bool {
+    let va = va as u64;
+    if va >> 39 != 0 {
+        return false;
+    }
+    let mut t = core::ptr::addr_of!(BOOT_L1) as *const u64;
+    let mut shift = 30;
+    loop {
+        // SAFETY: the kernel's tables are identity mapped, and indices are
+        // < 512; only `unmap_boot_blocks` changes them after boot.
+        let d = unsafe { t.add(((va >> shift) & 511) as usize).read_volatile() };
+        if d & 1 == 0 {
+            return false;
+        }
+        if shift > 12 && d & 2 != 0 {
+            if d & PXN_TABLE != 0 {
+                return false;
+            }
+            t = table(d);
+            shift -= 9;
+            continue;
+        }
+        // A level-3 entry must be a page (bit 1); AP[2] (bit 7) is
+        // read-only.
+        return (shift > 12 || d & 2 != 0) && d & PXN == 0 && d & (1 << 7) != 0;
+    }
 }
 
 /// TTBR0_EL1 value of the kernel's own tables (ASID 0).

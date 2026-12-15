@@ -9,7 +9,9 @@
 //! 2. Pick its boot stack: `__boot_stacks_top - cpu * BOOT_STACK_SIZE`.
 //! 3. Enable FP/SIMD, the MMU (identity map, caches on) and install VBAR_EL1.
 //!
-//! The primary core additionally patches the level-1 table, clears `.bss`
+//! The primary core additionally fills in the kernel's translation tables
+//! (the level-1 and level-2 entries leading to the kernel image, and the
+//! level-3 table of the 2 MiB block holding its code), clears `.bss`
 //! and calls `boot_primary` with the exception level it was
 //! entered at. Secondary cores enter at `__pt_secondary_entry` (released by
 //! PSCI `CPU_ON` on QEMU virt or by the spin table on the Raspberry Pi) and
@@ -58,13 +60,46 @@ _start:
     add     x9, x9, :lo12:__boot_stacks_top
     mov     sp, x9
 
-    // BOOT_L1[0] = &BOOT_L2 | table descriptor
+    // The kernel's tables, written with the MMU off (secondary cores only
+    // load them). x10 = __kernel_start.
+    adrp    x10, __kernel_start
+    add     x10, x10, :lo12:__kernel_start
+    // BOOT_L1[__kernel_start >> 30] = &BOOT_L2 | table descriptor
     adrp    x9, {l2}
     add     x9, x9, :lo12:{l2}
     orr     x9, x9, #3
-    adrp    x10, {l1}
-    add     x10, x10, :lo12:{l1}
-    str     x9, [x10]
+    adrp    x11, {l1}
+    add     x11, x11, :lo12:{l1}
+    lsr     x12, x10, #30
+    str     x9, [x11, x12, lsl #3]
+    // BOOT_L2[(__kernel_start >> 21) % 512] = &BOOT_L3 | table descriptor
+    adrp    x9, {l3}
+    add     x9, x9, :lo12:{l3}
+    orr     x13, x9, #3
+    adrp    x11, {l2}
+    add     x11, x11, :lo12:{l2}
+    ubfx    x12, x10, #21, #9
+    str     x13, [x11, x12, lsl #3]
+    // BOOT_L3[i] (page pa = block base + i * 4 KiB) = pa | KERNEL_TEXT_PAGE
+    // for __kernel_start <= pa < __text_end, else pa | KERNEL_DATA_PAGE.
+    // The linker scripts check that the text fits in this one block.
+    and     x11, x10, #0xffffffffffe00000
+    adrp    x12, __text_end
+    add     x12, x12, :lo12:__text_end
+    ldr     x13, ={data_page}
+    ldr     x14, ={text_page}
+    mov     x15, #0
+7:  add     x16, x11, x15, lsl #12
+    orr     x17, x16, x13
+    cmp     x16, x10
+    b.lo    8f
+    cmp     x16, x12
+    b.hs    8f
+    orr     x17, x16, x14
+8:  str     x17, [x9, x15, lsl #3]
+    add     x15, x15, #1
+    cmp     x15, #512
+    b.lo    7b
     dsb     sy
 
     bl      __pt_cpu_setup
@@ -212,6 +247,9 @@ __pt_boot_dtb:
 "#,
     l1 = sym super::mmu::BOOT_L1,
     l2 = sym super::mmu::BOOT_L2,
+    l3 = sym super::mmu::BOOT_L3,
+    text_page = const super::mmu::KERNEL_TEXT_PAGE,
+    data_page = const super::mmu::KERNEL_DATA_PAGE,
     primary = sym crate::kernel::boot_primary,
     secondary = sym crate::kernel::boot_secondary,
     vectors = sym super::vectors::__pt_vectors,
@@ -241,6 +279,7 @@ pub fn secondary_entry_addr() -> usize {
 
 extern "C" {
     static __kernel_start: u8;
+    static __text_end: u8;
     static __kernel_end: u8;
     static __heap_start: u8;
     static __heap_end: u8;
@@ -260,6 +299,12 @@ pub fn firmware_dtb() -> usize {
     }
     // SAFETY: written once by `_start` before any Rust code runs.
     unsafe { core::ptr::read_volatile(core::ptr::addr_of!(__pt_boot_dtb)) as usize }
+}
+
+/// `(start, end)` of the kernel's code (`.text.boot`, `.vectors`, `.text`),
+/// the only memory EL1 may execute (see [`super::mmu`]). Page aligned.
+pub fn kernel_text() -> (usize, usize) {
+    (core::ptr::addr_of!(__kernel_start) as usize, core::ptr::addr_of!(__text_end) as usize)
 }
 
 /// `(start, end)` of the kernel image including boot stacks and heap.

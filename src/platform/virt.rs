@@ -13,11 +13,13 @@ pub mod memory_map {
     use crate::arch::mmu::{device_block, normal_block};
 
     const fn l2() -> [u64; 512] {
-        // First GiB: flash, GIC, UART, RTC, virtio... all MMIO.
+        // Second GiB: RAM, where the kernel image is (linked at
+        // 0x4008_0000). The entry of the kernel's block is patched at boot
+        // to point at BOOT_L3.
         let mut t = [0u64; 512];
         let mut i = 0;
         while i < 512 {
-            t[i] = device_block((i as u64) << 21);
+            t[i] = normal_block(RAM_START as u64 + ((i as u64) << 21));
             i += 1;
         }
         t
@@ -25,8 +27,10 @@ pub mod memory_map {
 
     const fn l1() -> [u64; 512] {
         let mut t = [0u64; 512];
-        // t[0] is patched at boot to point at the level-2 table.
-        t[1] = normal_block(0x4000_0000); // RAM, first GiB
+        // First GiB: flash, GIC, UART, RTC, virtio... all MMIO.
+        t[0] = device_block(0);
+        // t[1] (RAM, first GiB) is patched at boot to point at the level-2
+        // table.
         t[2] = normal_block(0x8000_0000); // RAM, second GiB
         t
     }
@@ -39,7 +43,7 @@ pub mod memory_map {
 
     /// Level-1 entries (1 GiB each).
     pub const L1_ENTRIES: [u64; 512] = l1();
-    /// Level-2 entries for the first GiB (2 MiB each).
+    /// Level-2 entries for the GiB holding the kernel (2 MiB each).
     pub const L2_ENTRIES: [u64; 512] = l2();
 }
 
