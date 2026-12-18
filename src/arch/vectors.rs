@@ -466,6 +466,9 @@ pub(crate) fn exception_class(esr: u64) -> &'static str {
 
 /// Dump an unexpected exception and stop the system.
 extern "C" fn fatal_exception(frame: &TrapFrame, kind: u64) -> ! {
+    // As the panic handler: the other cores stop at their next interrupt
+    // instead of running threads, user code included.
+    crate::kernel::stop_other_cpus();
     let (esr, far): (u64, u64);
     // SAFETY: reading syndrome registers has no side effects.
     unsafe {
