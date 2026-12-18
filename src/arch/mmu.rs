@@ -255,11 +255,17 @@ pub fn sync_icache(start: usize, len: usize) {
     // SAFETY: reading CTR_EL0 has no side effects.
     unsafe { asm!("mrs {}, ctr_el0", out(reg) ctr, options(nomem, nostack, preserves_flags)) };
     let line = 4usize << ((ctr >> 16) & 0xf);
+    // Saturating, and stopping when the next line would wrap: no overflow
+    // for a range that ends at or near the top of the address space.
+    let end = start.saturating_add(len);
     let mut a = start & !(line - 1);
-    while a < start + len {
+    while a < end {
         // SAFETY: cleaning a mapped line is harmless.
         unsafe { asm!("dc cvau, {}", in(reg) a, options(nostack, preserves_flags)) };
-        a += line;
+        match a.checked_add(line) {
+            Some(n) => a = n,
+            None => break,
+        }
     }
     // SAFETY: barriers and I-cache invalidation only.
     unsafe { asm!("dsb ish", "ic ialluis", "dsb ish", "isb", options(nostack, preserves_flags)) };

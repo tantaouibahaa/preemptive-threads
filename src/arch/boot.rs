@@ -210,6 +210,9 @@ __pt_cpu_setup:
     msr     mdscr_el1, xzr
     msr     pmuserenr_el0, xzr
     msr     tpidrro_el0, xzr        // nothing left over for EL0 to read
+    // No per-core data yet: fatal_exception reads TPIDR_EL1 as a pointer
+    // when it is non-zero, and the vectors are installed below.
+    msr     tpidr_el1, xzr
     msr     cntp_ctl_el0, xzr
     msr     cntv_ctl_el0, xzr
     // CNTKCTL_EL1: EL0 may read the counters (EL0PCTEN, EL0VCTEN) but not
