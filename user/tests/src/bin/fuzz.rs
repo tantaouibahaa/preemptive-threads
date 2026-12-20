@@ -34,7 +34,7 @@ ulib::entry!(main);
 
 const PAGE: u64 = 4096;
 const USER_BASE: u64 = 0x40_0000_0000;
-const USER_END: u64 = 0x41_0000_0000;
+const USER_END: u64 = 0x40_4000_0000;
 const STACK_BOTTOM: u64 = USER_END - 64 * 1024;
 const MAX_FDS: u64 = 32;
 const NSYS: usize = 29; // syscall numbers 0..=26, plus 2 out of range

@@ -74,8 +74,9 @@ pt-os> help
 
 ## Status and tests
 
-`make test` runs every row below on all three QEMU machines, and GitHub
-Actions runs it on every push.
+`make test` runs every row below, and the PXN negative test
+(`make test-pxn`), on all three QEMU machines; GitHub Actions runs the rows
+on every push.
 
 | Machine | thread tests (`make test-threads`) | OS tests (`make test-os`) | shell session (`make test-shell`) |
 |---------|------------------|--------------|----------------|

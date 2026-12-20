@@ -158,6 +158,12 @@ kernel and `user/` holds the programs.
 - `free_frame` detects a double free, or a frame the allocator never
   handed out, with a bitmap of allocated frames and panics
   (`try_free_frame` returns the error).
+- A fatal exception stops the other cores (`stop_other_cpus`, as the panic
+  handler does), so they no longer keep running threads, user code
+  included. `TPIDR_EL1` is zeroed before the vectors are installed, so a
+  fatal exception at boot does not read it as a per-core pointer.
+  `sync_icache` saturates instead of overflowing for a range that ends near
+  the top of the address space. All three were found by Basalt's proofs.
 - The thread test kernel's watchdog is disarmed before the verdict, so
   it cannot fire after a non-semihosting exit.
 - Console output no longer keeps IRQs masked while it waits for the UART:
