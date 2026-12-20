@@ -57,11 +57,11 @@ fn main(_args: Args) -> i32 {
     if ulib::wait(-1).0 != -errno::ECHILD {
         return 13;
     }
-    // hwinfo: into kernel memory, past the end of the stack, then for real.
+    // hwinfo: into kernel memory, across the end of the stack, then for real.
     if unsafe { ulib::syscall(nr::HWINFO, 0x8_0000, 0, 0) } != -errno::EFAULT {
         return 14;
     }
-    if unsafe { ulib::syscall(nr::HWINFO, 0x41_0000_0000 - 64, 0, 0) } != -errno::EFAULT {
+    if unsafe { ulib::syscall(nr::HWINFO, 0x40_4000_0000 - 64, 0, 0) } != -errno::EFAULT {
         return 15;
     }
     let Ok(hw) = ulib::hwinfo() else { return 16 };

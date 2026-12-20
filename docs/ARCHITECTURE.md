@@ -33,7 +33,7 @@ test modes.
                BOOT_L2[kernel block] = &BOOT_L3 | table,
                BOOT_L3 = the kernel's 2 MiB block in pages (code RX, rest PXN)
        ▼
-  __pt_cpu_setup: CPACR_EL1.FPEN, MDSCR_EL1 = PMUSERENR_EL0 = TPIDRRO_EL0 = 0, EL1 timers off,
+  __pt_cpu_setup: CPACR_EL1.FPEN, MDSCR_EL1 = PMUSERENR_EL0 = TPIDRRO_EL0 = TPIDR_EL1 = 0, EL1 timers off,
                   MAIR/TCR/TTBR0, TLB + I-cache invalidate,
                   SCTLR_EL1 = M | C | I | WXN, VBAR_EL1
        │
@@ -339,7 +339,7 @@ above, unchanged.
  │ ...   │ invalid                                                         │
  └───────┴─────────────────────────────────────────────────────────────────┘
 
- user window (VA 0x40_0000_0000 .. 0x41_0000_0000, 1 GiB)
+ user window (VA 0x40_0000_0000 .. 0x40_4000_0000, 1 GiB)
  0x40_0000_0000  ┌──────────────────────────┐
                  │ unmapped (1 MiB)         │  catches small bad pointers
  0x40_0010_0000  ├──────────────────────────┤
@@ -353,7 +353,7 @@ above, unchanged.
                  │ guard page (unmapped)    │
  STACK_BOTTOM    ├──────────────────────────┤
                  │ stack 64 KiB RW-  ▼      │  argv strings, argc/argv/envp/auxv
- 0x41_0000_0000  └──────────────────────────┘  (= STACK_TOP = USER_END)
+ 0x40_4000_0000  └──────────────────────────┘  (= STACK_TOP = USER_END)
 ```
 
 * The kernel stays identity-mapped in the low VA range, in every address
@@ -741,8 +741,9 @@ README.
 `make test` is the gate: the thread tests (`examples/test_kernel.rs`), the
 OS tests (`os/examples/os_test.rs`) and the shell session, each on QEMU
 `virt` (EL1), `virt-el2` (EL2 to EL1) and `raspi3b` (the Pi's flat image
-through the spin-table stub), as in CI. The OS tests include three fuzzers
-with fixed seeds, so CI runs a few seconds of each:
+through the spin-table stub), as in CI, and the PXN negative test
+(`make test-pxn`, not in CI) on the same machines. The OS tests include
+three fuzzers with fixed seeds, so CI runs a few seconds of each:
 
 * **System calls** (`user/tests/src/bin/fuzz.rs`, test `fuzz_syscalls`).
   A master process runs workers one at a time. Each worker makes system
